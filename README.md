@@ -13,6 +13,9 @@
   - 입력창에서 `Enter`는 보내기, `Esc`는 취소예요. 끝나면 게임으로 포커스가 돌아가요.
 - 위치·크기 조정 모드와 X / Y / 너비 / 높이 숫자 입력을 지원해요.
 
+## 다운로드
+[Releases](https://github.com/tsoul1/chzzk-chat-overlay/releases/latest)에서 `ChzzkChatOverlay3.exe`를 받으면 돼요. 설치는 필요 없어요.
+
 ## 사용법
 1. `ChzzkChatOverlay3.exe`를 실행해요.
 2. 설정창에 치지직 방송 주소(또는 채널 ID)와 유튜브 라이브 주소(또는 영상 ID, `@핸들`)를 넣고 [적용]을 눌러요.
