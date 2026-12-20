@@ -38,6 +38,8 @@ DEFAULTS = {
     "max_lines": 15,
     "font_scale": 100,
     "show_badge": True,
+    "auto_hide": False,      # 채팅이 한동안 없으면 글자를 서서히 숨김
+    "auto_hide_sec": 15,
     "edge_ua_login": False,  # 구글 로그인이 막힐 때 Edge 표준 식별자로 로그인
     "rect": None,
     "visible": True,
@@ -218,6 +220,11 @@ def load_config():
     cfg["opacity"] = max(20, min(100, int(cfg.get("opacity", 100))))
     cfg["max_lines"] = max(1, min(100, int(cfg.get("max_lines", 15))))
     cfg["font_scale"] = max(60, min(200, int(cfg.get("font_scale", 100))))
+    try:
+        cfg["auto_hide_sec"] = max(5, min(600, int(cfg.get("auto_hide_sec", 15))))
+    except (TypeError, ValueError):
+        cfg["auto_hide_sec"] = 15
+    cfg["auto_hide"] = bool(cfg.get("auto_hide", False))
     return cfg
 
 
@@ -478,7 +485,7 @@ SOURCE_JS = r"""
 # ---------------------------------------------------------------- 오버레이 화면 (자체 페이지)
 OVERLAY_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
 html,body{margin:0;height:100%;background:transparent;overflow:hidden;font-family:'Malgun Gothic','맑은 고딕',sans-serif}
-#list{position:absolute;left:0;right:0;top:0;bottom:0;display:flex;flex-direction:column;justify-content:flex-end;overflow:hidden;padding:4px 6px;box-sizing:border-box}
+#list{transition:opacity .5s ease;position:absolute;left:0;right:0;top:0;bottom:0;display:flex;flex-direction:column;justify-content:flex-end;overflow:hidden;padding:4px 6px;box-sizing:border-box}
 .ln{color:#fff;font-weight:bold;font-size:calc(14px * var(--fs));line-height:1.35;margin:1px 0;word-break:break-word;opacity:var(--op);
  text-shadow:-1px -1px 0 #000,1px -1px 0 #000,-1px 1px 0 #000,1px 1px 0 #000,0 0 4px #000}
 .b{display:inline-block;font-size:.68em;line-height:1.5;padding:0 .4em;margin-right:.35em;border-radius:.35em;vertical-align:.12em;text-shadow:none;letter-spacing:.02em}
@@ -492,6 +499,7 @@ html.nobadge .b.cz,html.nobadge .b.yt{display:none}
 #tgt{font:bold 12px 'Malgun Gothic',sans-serif;color:#00e0a8;margin-bottom:3px}#inbox.yt #tgt{color:#ff6b6b}
 #inp{width:100%;box-sizing:border-box;background:#111;color:#fff;border:1px solid #444;border-radius:5px;padding:6px 7px;font:14px 'Malgun Gothic',sans-serif;outline:none}
 #hint{font:11px 'Malgun Gothic',sans-serif;color:#aaa;margin-top:2px}
+html.idle:not(.chat):not(.edit) #list{opacity:0}
 html.chat #inbox{display:block}
 html.chat #list{bottom:84px}
 html.edit body{background:rgba(0,0,0,.45);outline:2px dashed #3fd;outline-offset:-2px}
@@ -519,10 +527,16 @@ function line(m){
   }
   return d;
 }
-ov.add=function(arr){ for(const m of arr) list.appendChild(line(m)); ov.trim(); };
+ov.add=function(arr,fresh){ for(const m of arr) list.appendChild(line(m)); ov.trim(); if(fresh&&arr.length) ov.ahArm(); };
+// 자동 숨김: 새 채팅이 ah.sec초 동안 없으면 글자를 서서히 숨김 (입력/조정 중엔 안 숨김)
+ov.ah={on:false,sec:15,t:null};
+ov.ahArm=function(){ clearTimeout(ov.ah.t); ov.ah.t=null; H.classList.remove('idle');
+  if(ov.ah.on && ov.mode==='view') ov.ah.t=setTimeout(()=>{ ov.ah.t=null; if(ov.ah.on && ov.mode==='view') H.classList.add('idle'); }, ov.ah.sec*1000); };
 ov.trim=function(){ while(list.children.length>ov.max) list.removeChild(list.firstChild); };
 ov.sys=function(text,ms){ const d=line({s:'sys',p:[text]}); list.appendChild(d); ov.trim(); if(ms) setTimeout(()=>d.remove(),ms); };
-ov.cfg=function(c){ ov.max=c.max_lines||15; H.style.setProperty('--op',c.opacity/100); H.style.setProperty('--fs',c.font_scale/100); H.classList.toggle('nobadge',!c.show_badge); ov.trim(); };
+ov.cfg=function(c){ const on=!!c.auto_hide, sec=Math.max(5,Math.min(600,+c.auto_hide_sec||15));
+  if(on!==ov.ah.on||sec!==ov.ah.sec){ ov.ah.on=on; ov.ah.sec=sec; ov.ahArm(); }
+  ov.max=c.max_lines||15; H.style.setProperty('--op',c.opacity/100); H.style.setProperty('--fs',c.font_scale/100); H.classList.toggle('nobadge',!c.show_badge); ov.trim(); };
 ov.setMode=function(m,t){
   ov.mode=m; if(t) ov.target=t;
   H.classList.toggle('chat',m==='chat'); H.classList.toggle('edit',m==='edit');
@@ -530,6 +544,7 @@ ov.setMode=function(m,t){
     inp.value=''; setTimeout(()=>inp.focus(),20); setTimeout(()=>inp.focus(),200); }
   else { inp.blur(); }
   if(m==='edit' && !list.children.length){ ov.sys('(위치 조정용 예시 줄)'); }
+  ov.ahArm();   // 입력/조정 중엔 타이머 멈춤, 보기 모드로 돌아오면 다시 시작
 };
 document.getElementById('grip').addEventListener('mousedown',e=>{ if(e.button!==0)return; e.preventDefault(); api().native_resize(); });
 inp.addEventListener('keydown',e=>{
@@ -637,12 +652,18 @@ class SettingsApi:
     def set_value(self, key, value):
         if key in ("opacity", "max_lines", "font_scale"):
             self._app.cfg[key] = int(value)
-        elif key in ("show_badge", "edge_ua_login"):
+        elif key == "auto_hide_sec":
+            try:
+                self._app.cfg[key] = max(5, min(600, int(float(value))))
+            except (TypeError, ValueError):
+                return self._app.cfg[key]
+        elif key in ("show_badge", "edge_ua_login", "auto_hide"):
             self._app.cfg[key] = bool(value)
         else:
             return
         save_config(self._app.cfg)
         self._app.push_cfg()
+        return self._app.cfg[key]
 
     def set_edit(self, on):
         self._app.set_mode("edit" if on else "view")
@@ -784,6 +805,13 @@ class App:
                         self.enter_chat(cmd.split()[1])
                     elif cmd == "done":
                         self.exit_chat()
+                    elif cmd.startswith("set "):       # 설정값 바꾸기 (설정창과 같은 경로)
+                        _, k, v = cmd.split(" ", 2)
+                        log(f"[debug] set {k} -> {SettingsApi(self).set_value(k, json.loads(v))}")
+                    elif cmd == "toggle":
+                        self.toggle_visible()
+                    elif cmd.startswith("mode "):
+                        self.set_mode(cmd.split()[1])
                     elif cmd.startswith("js "):
                         _, p, code = cmd.split(" ", 2)
                         w = self.overlay if p == "ov" else self.src[p]
@@ -847,7 +875,7 @@ class App:
                 self._ui(lambda f: f.SetBounds(x, y, w, h))
 
     def push_cfg(self):
-        c = {k: self.cfg[k] for k in ("opacity", "max_lines", "font_scale", "show_badge")}
+        c = {k: self.cfg[k] for k in ("opacity", "max_lines", "font_scale", "show_badge", "auto_hide", "auto_hide_sec")}
         self._ov_js("ov.cfg(" + json.dumps(c) + ")")
 
     def _apply_style(self):
@@ -943,7 +971,8 @@ class App:
         if not out:
             return
         self.history.extend(out)
-        self._ov_js("ov.add(" + json.dumps(out, ensure_ascii=False) + ")")
+        # 처음 불러온 채팅(init)은 '새 채팅'으로 치지 않음 → 자동 숨김 타이머를 다시 켜지 않음
+        self._ov_js("ov.add(" + json.dumps(out, ensure_ascii=False) + (")" if init else ", true)"))
 
     def on_src_status(self, p, st):
         if isinstance(st, dict):
@@ -1186,6 +1215,7 @@ class App:
             user32.ShowWindow(self.hwnd, SW_SHOWNA if self.visible else SW_HIDE)
             if self.visible:
                 self._apply_style()
+                self._ov_js("ov.ahArm()")   # 다시 보이면 바로 보여 주고 자동 숨김 타이머 재시작
             self.cfg["visible"] = self.visible
             save_config(self.cfg)
 
@@ -1413,6 +1443,9 @@ button:hover{background:#eef}
  <div class="row"><label>보여줄 채팅 줄 수</label><input type="range" min="1" max="50" id="max_lines"><span class="val" id="v_max_lines"></span></div>
  <div class="row"><label>글자 크기</label><input type="range" min="60" max="200" step="5" id="font_scale"><span class="val" id="v_font_scale"></span></div>
  <div class="row"><label style="width:auto"><input type="checkbox" id="show_badge"> 줄 앞에 [치지직]/[YT] 표시</label></div>
+ <div class="row"><label style="width:auto"><input type="checkbox" id="auto_hide"> 채팅 없으면 자동 숨김</label>
+  <input type="number" id="auto_hide_sec" min="5" max="600" style="width:62px">초 동안 새 채팅이 없으면</div>
+ <div class="hint">새 채팅이 오면 다시 나타나요. 입력창·위치 조정 중엔 숨기지 않고, 단축키로 직접 숨긴 건 그대로 유지돼요.</div>
 </fieldset>
 <fieldset><legend>위치 / 크기</legend>
  <div class="row"><button id="editbtn" onclick="toggleEdit()">위치·크기 조정 시작</button><button onclick="api().toggle()">보이기/숨기기</button><button onclick="api().reload()">채팅 새로고침</button></div>
@@ -1435,7 +1468,8 @@ function render(){ const c=state.cfg;
  document.getElementById('cz').value=c.chzzk_input||''; document.getElementById('yt').value=c.youtube_input||'';
  for(const k of HK){ const el=document.getElementById('k_'+k); el.textContent=c[k]; el.classList.remove('cap'); }
  for(const k of ['opacity','max_lines','font_scale']){ document.getElementById(k).value=c[k]; showVal(k); }
- for(const k of ['show_badge','edge_ua_login']) document.getElementById(k).checked=!!c[k];
+ for(const k of ['show_badge','edge_ua_login','auto_hide']) document.getElementById(k).checked=!!c[k];
+ document.getElementById('auto_hide_sec').value=c.auto_hide_sec;
  const errs=Object.keys(state.errors||{}); document.getElementById('kmsg').innerHTML = errs.length ? '<span class="err">다른 프로그램(또는 v2)이 쓰고 있어요: '+errs.map(i=>c[HK[i-1]]).join(', ')+'</span>' : '';
 }
 function showVal(k){ const v=document.getElementById(k).value; document.getElementById('v_'+k).textContent = k==='max_lines' ? v+'줄' : v+'%'; }
@@ -1457,7 +1491,8 @@ async function applyRect(){ const v=['rx','ry','rw','rh'].map(id=>parseInt(docum
 ['rx','ry','rw','rh'].forEach(id=>document.getElementById(id).addEventListener('keydown',e=>{ if(e.key==='Enter') applyRect(); }));
 async function resetKeys(){ state=await api().reset_hotkeys(); render(); }
 for(const k of ['opacity','max_lines','font_scale']) document.getElementById(k).addEventListener('input', e=>{ showVal(k); api().set_value(k, e.target.value); });
-for(const k of ['show_badge','edge_ua_login']) document.getElementById(k).addEventListener('change', e=>api().set_value(k, e.target.checked));
+for(const k of ['show_badge','edge_ua_login','auto_hide']) document.getElementById(k).addEventListener('change', e=>api().set_value(k, e.target.checked));
+document.getElementById('auto_hide_sec').addEventListener('change', async e=>{ const v=await api().set_value('auto_hide_sec', e.target.value); if(v!=null) e.target.value=v; });
 async function toggleEdit(){ editing=!editing; await api().set_edit(editing); document.getElementById('editbtn').textContent = editing ? '조정 끝' : '위치·크기 조정 시작'; loadRect(); }
 function stText(s){ if(!s.url) return [s.msg||'꺼짐','#666'];
  if(s.ok===null||s.ok===undefined) return ['연결 중…','#666'];
