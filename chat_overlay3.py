@@ -2,7 +2,7 @@
 """
 치지직 + 유튜브 채팅 오버레이 3 (혼합형)
 - 치지직 채팅과 유튜브 라이브 채팅을 한 줄기로 합쳐서, 배경 없이 글자만 게임 위에 보여줍니다.
-  줄 앞에 [치지직] / [YT] 표시가 붙어요. 둘 중 하나만 써도 됩니다.
+  줄 앞에 [치지직] / [유튜브] 표시가 붙어요. 둘 중 하나만 써도 됩니다.
 - 진짜 채팅 페이지 두 개를 화면 밖 창(WebView2)에 열어 두고 새 채팅을 읽어 옵니다.
 - 치지직 입력 단축키(기본 Ctrl+Enter) / 유튜브 입력 단축키(기본 Ctrl+Shift+Enter)를 누르면
   입력창이 나타나고, Enter로 그 플랫폼 채팅에 보냅니다. Esc는 취소. 보낸 뒤엔 게임으로 돌아갑니다.
@@ -15,6 +15,7 @@ import os
 import queue
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -31,6 +32,9 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
+APP_VERSION = "3.3.0"
+REPO = "tsoul1/chzzk-chat-overlay"
+RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
 V2_ID = "ChzzkChatOverlay2"
 OVERLAY_TITLE = "ChzzkChatOverlay3-View"
@@ -51,6 +55,11 @@ DEFAULTS = {
     "recent": [],            # 최근 본 방송 (최대 10개)
     "preset_hotkeys": True,  # 수식키+1~9 로 프리셋 1~9 전환
     "preset_hk_mod": "Ctrl+Alt",
+    "cz_enabled": True,      # [연결 해제]를 누르면 False (주소는 남겨 둠)
+    "yt_enabled": True,
+    "cz_was_logged": False,  # 로그인돼 있었는지 (풀렸을 때 알려 주려고)
+    "yt_was_logged": False,
+    "tray_tip_shown": False,
     "rect": None,
     "visible": True,
 }
@@ -216,6 +225,10 @@ class HotkeyThread(threading.Thread):
 
 # ---------------------------------------------------------------- 설정/로그
 def data_dir(app_id=APP_ID):
+    if app_id == APP_ID and os.environ.get("CCO3_DATA"):     # 테스트용: 다른 데이터 폴더
+        d = os.environ["CCO3_DATA"]
+        os.makedirs(d, exist_ok=True)
+        return d
     d = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), app_id)
     os.makedirs(d, exist_ok=True)
     return d
@@ -239,6 +252,8 @@ def load_config():
     except (TypeError, ValueError):
         cfg["auto_hide_sec"] = 15
     cfg["auto_hide"] = bool(cfg.get("auto_hide", False))
+    for k in ("cz_enabled", "yt_enabled", "cz_was_logged", "yt_was_logged", "tray_tip_shown"):
+        cfg[k] = bool(cfg.get(k, DEFAULTS[k]))
     cfg["preset_hotkeys"] = bool(cfg.get("preset_hotkeys", True))
     if cfg.get("preset_hk_mod") not in PRESET_MODS:
         cfg["preset_hk_mod"] = DEFAULTS["preset_hk_mod"]
@@ -293,6 +308,256 @@ def copy_v2_login(storage):
         log(f"v2 로그인 정보 일부 복사 실패: {str(e)[:200]}")
     except OSError as e:
         log(f"v2 로그인 정보 복사 실패: {e!r}")
+
+
+# ---------------------------------------------------------------- 로그인 쿠키 백업 (윈도우 계정으로 암호화: DPAPI)
+class _BLOB(ctypes.Structure):
+    _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+_crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+_crypt32.CryptProtectData.argtypes = [ctypes.POINTER(_BLOB), wintypes.LPCWSTR, ctypes.POINTER(_BLOB), ctypes.c_void_p,
+                                      ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_BLOB)]
+_crypt32.CryptUnprotectData.argtypes = [ctypes.POINTER(_BLOB), ctypes.c_void_p, ctypes.POINTER(_BLOB), ctypes.c_void_p,
+                                        ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_BLOB)]
+kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+
+
+def _dpapi(data, protect):
+    buf = ctypes.create_string_buffer(data, len(data))
+    src = _BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    out = _BLOB()
+    fn = _crypt32.CryptProtectData if protect else _crypt32.CryptUnprotectData
+    ok = fn(ctypes.byref(src), None, None, None, None, 0x1, ctypes.byref(out))   # 0x1 = UI 없이
+    if not ok:
+        raise OSError(ctypes.get_last_error(), "DPAPI")
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        kernel32.LocalFree(ctypes.cast(out.pbData, ctypes.c_void_p))
+
+
+def save_secret(name, obj):
+    try:
+        with open(os.path.join(data_dir(), name), "wb") as f:
+            f.write(_dpapi(json.dumps(obj).encode("utf-8"), True))
+    except Exception as e:  # noqa
+        log(f"백업 저장 오류({name}): {e!r}")
+
+
+def load_secret(name):
+    p = os.path.join(data_dir(), name)
+    if not os.path.exists(p):
+        return None
+    try:
+        with open(p, "rb") as f:
+            return json.loads(_dpapi(f.read(), False).decode("utf-8"))
+    except Exception as e:  # noqa
+        log(f"백업 읽기 오류({name}): {e!r}")
+        return None
+
+
+def drop_secret(name):
+    try:
+        os.remove(os.path.join(data_dir(), name))
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- 새 버전 확인
+def ver_tuple(v):
+    nums = re.findall(r"\d+", str(v or ""))[:3]
+    return tuple(int(n) for n in nums) + (0,) * (3 - len(nums))
+
+
+def current_version():
+    return os.environ.get("CCO3_VERSION") or APP_VERSION    # 테스트용: 옛 버전인 척
+
+
+def check_latest():
+    req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
+                                 headers={"User-Agent": "ChzzkChatOverlay3-update-check",
+                                          "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        j = json.loads(r.read().decode("utf-8", "replace"))
+    tag = str(j.get("tag_name") or "")
+    url = str(j.get("html_url") or RELEASES_URL)
+    if not url.startswith("https://github.com/" + REPO):
+        url = RELEASES_URL
+    return tag, url
+
+
+# ---------------------------------------------------------------- 트레이 아이콘 (Win32 Shell_NotifyIcon)
+LRESULT = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HICON),
+                ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HBRUSH), ("lpszMenuName", wintypes.LPCWSTR),
+                ("lpszClassName", wintypes.LPCWSTR)]
+
+
+class NOTIFYICONDATAW(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("hWnd", HWND), ("uID", wintypes.UINT), ("uFlags", wintypes.UINT),
+                ("uCallbackMessage", wintypes.UINT), ("hIcon", wintypes.HICON), ("szTip", wintypes.WCHAR * 128),
+                ("dwState", wintypes.DWORD), ("dwStateMask", wintypes.DWORD), ("szInfo", wintypes.WCHAR * 256),
+                ("uVersion", wintypes.UINT), ("szInfoTitle", wintypes.WCHAR * 64), ("dwInfoFlags", wintypes.DWORD),
+                ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", wintypes.HICON)]
+
+
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+_sig(shell32.Shell_NotifyIconW, wintypes.BOOL, wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW))
+_sig(shell32.ExtractIconExW, wintypes.UINT, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.HICON),
+     ctypes.POINTER(wintypes.HICON), wintypes.UINT)
+_sig(user32.DefWindowProcW, LRESULT, HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+_sig(user32.RegisterClassW, wintypes.ATOM, ctypes.POINTER(WNDCLASSW))
+_sig(user32.CreateWindowExW, HWND, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_int,
+     ctypes.c_int, ctypes.c_int, ctypes.c_int, HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p)
+_sig(user32.DestroyWindow, wintypes.BOOL, HWND)
+_sig(user32.RegisterWindowMessageW, wintypes.UINT, wintypes.LPCWSTR)
+_sig(user32.CreatePopupMenu, wintypes.HMENU)
+_sig(user32.AppendMenuW, wintypes.BOOL, wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR)
+_sig(user32.TrackPopupMenu, wintypes.BOOL, wintypes.HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+     HWND, ctypes.c_void_p)
+_sig(user32.DestroyMenu, wintypes.BOOL, wintypes.HMENU)
+_sig(user32.PostMessageW, wintypes.BOOL, HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+_sig(user32.LoadIconW, wintypes.HICON, wintypes.HINSTANCE, ctypes.c_void_p)
+_sig(user32.LoadImageW, wintypes.HANDLE, wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int,
+     ctypes.c_int, wintypes.UINT)
+_sig(user32.PostQuitMessage, None, ctypes.c_int)
+_sig(user32.TranslateMessage, wintypes.BOOL, ctypes.POINTER(wintypes.MSG))
+_sig(user32.DispatchMessageW, LRESULT, ctypes.POINTER(wintypes.MSG))
+_sig(kernel32.GetModuleHandleW, wintypes.HMODULE, wintypes.LPCWSTR)
+
+WM_TRAY, WM_CLOSE, WM_DESTROY, WM_NULL = 0x8002, 0x0010, 0x0002, 0x0000
+NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 0x1, 0x2, 0x4, 0x10
+TRAY_OPEN, TRAY_TOGGLE, TRAY_QUIT = 1, 2, 3
+
+
+def app_icon_path():
+    """exe면 exe 안의 아이콘, 아니면 옆의 app.ico."""
+    if getattr(sys, "frozen", False):
+        return sys.executable
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.ico")
+    return p if os.path.exists(p) else ""
+
+
+class Tray(threading.Thread):
+    def __init__(self, app):
+        super().__init__(daemon=True)
+        self.app = app
+        self.hwnd = None
+        self.ready = threading.Event()
+        self._proc = WNDPROC(self._wndproc)   # 참조 유지 (GC 방지)
+        self._nid = None
+
+    def _icon(self):
+        path = app_icon_path()
+        if path:
+            small = wintypes.HICON()
+            if path.lower().endswith(".ico"):
+                h = user32.LoadImageW(None, path, 1, 16, 16, 0x10)
+                if h:
+                    return h
+            elif shell32.ExtractIconExW(path, 0, None, ctypes.byref(small), 1) and small.value:
+                return small
+        return user32.LoadIconW(None, ctypes.c_void_p(32512))
+
+    def run(self):
+        try:
+            hinst = kernel32.GetModuleHandleW(None)
+            wc = WNDCLASSW()
+            wc.lpfnWndProc = self._proc
+            wc.hInstance = hinst
+            wc.lpszClassName = "CCO3TrayWnd"
+            user32.RegisterClassW(ctypes.byref(wc))
+            self.hwnd = user32.CreateWindowExW(0, "CCO3TrayWnd", "CCO3Tray", 0, 0, 0, 0, 0, None, None, hinst, None)
+            self.msg_recreate = user32.RegisterWindowMessageW("TaskbarCreated")
+            self._add()
+        except Exception as e:  # noqa
+            log(f"트레이 시작 오류: {e!r}")
+        finally:
+            self.ready.set()
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+    def _add(self):
+        nid = NOTIFYICONDATAW()
+        nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
+        nid.hWnd = self.hwnd
+        nid.uID = 1
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uCallbackMessage = WM_TRAY
+        nid.hIcon = self._icon()
+        nid.szTip = f"채팅 오버레이 v{APP_VERSION}"
+        self._nid = nid
+        if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+            log("트레이 아이콘 추가 실패")
+
+    def balloon(self, title, text):
+        if not self._nid:
+            return
+        nid = self._nid
+        nid.uFlags = NIF_INFO
+        nid.szInfoTitle = title[:63]
+        nid.szInfo = text[:255]
+        nid.dwInfoFlags = 0x1   # NIIF_INFO
+        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+
+    def remove(self):
+        if self._nid:
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(self._nid))
+            self._nid = None
+        if self.hwnd:
+            user32.PostMessageW(self.hwnd, WM_CLOSE, 0, 0)
+
+    def _menu(self):
+        m = user32.CreatePopupMenu()
+        user32.AppendMenuW(m, 0, TRAY_OPEN, "설정 열기")
+        user32.AppendMenuW(m, 0, TRAY_TOGGLE, "오버레이 숨기기" if self.app.visible else "오버레이 보이기")
+        user32.AppendMenuW(m, 0x800, 0, None)   # 구분선
+        user32.AppendMenuW(m, 0, TRAY_QUIT, "종료")
+        pt = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(pt))
+        user32.SetForegroundWindow(self.hwnd)
+        cmd = user32.TrackPopupMenu(m, 0x0100 | 0x0002 | 0x0080, pt.x, pt.y, 0, self.hwnd, None)  # RETURNCMD|RIGHTBUTTON|NONOTIFY
+        user32.PostMessageW(self.hwnd, WM_NULL, 0, 0)
+        user32.DestroyMenu(m)
+        if cmd:
+            self.command(int(cmd))
+
+    def command(self, cmd):
+        fn = {TRAY_OPEN: self.app.show_settings, TRAY_TOGGLE: self.app.toggle_visible, TRAY_QUIT: self.app.quit}.get(cmd)
+        if fn:
+            threading.Thread(target=fn, daemon=True).start()
+
+    def _wndproc(self, hwnd, msg, wp, lp):
+        try:
+            if msg == WM_TRAY:
+                ev = lp & 0xFFFF
+                if ev in (0x0202, 0x0203):        # 왼쪽 클릭/더블클릭: 설정 열기
+                    self.command(TRAY_OPEN)
+                elif ev == 0x0205:                # 오른쪽 클릭: 메뉴
+                    self._menu()
+                return 0
+            if msg == getattr(self, "msg_recreate", -1) and self._nid is not None:   # 탐색기가 다시 켜짐
+                self._add()
+                return 0
+            if msg == WM_CLOSE:
+                user32.DestroyWindow(hwnd)
+                return 0
+            if msg == WM_DESTROY:
+                user32.PostQuitMessage(0)
+                return 0
+        except Exception as e:  # noqa
+            log(f"트레이 오류: {e!r}")
+        return user32.DefWindowProcW(hwnd, msg, wp, lp)
 
 
 # ---------------------------------------------------------------- 주소 해석
@@ -555,7 +820,8 @@ SOURCE_JS = r"""
   let timer = null;
   new MutationObserver(() => { if (!timer) timer = setTimeout(() => { timer = null; S.scan(); }, 250); })
     .observe(document.documentElement, {childList: true, subtree: true});
-  setInterval(() => { S.scan(); S.status(); }, 1000);
+  S.beat = Date.now();
+  setInterval(() => { S.beat = Date.now(); S.scan(); S.status(); }, 1000);
   // 유튜브: 실시간 채팅으로 바꾼 뒤 읽기 시작 (바꾸는 동안 쌓여 있던 채팅이 한꺼번에 들어오지 않게)
   if (P === 'yt') {
     S.started = 'wait';
@@ -708,7 +974,7 @@ html.idle:not(.chat):not(.edit) #list{opacity:0}
 #toast{position:absolute;left:6px;bottom:6px;max-width:calc(100% - 12px);box-sizing:border-box;padding:4px 10px;border-radius:6px;background:rgba(0,0,0,.8);
  border-left:4px solid #00c896;color:#fff;font:bold calc(14px * var(--fs)) 'Malgun Gothic',sans-serif;opacity:0;transition:opacity .3s;pointer-events:none;z-index:5;
  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#toast.on{opacity:1}
+#toast.on{opacity:1}#toast.warn{border-left-color:#ffb020}
 html.chat #toast{bottom:88px}
 html.chat #inbox{display:block}
 html.chat #list{bottom:84px}
@@ -729,7 +995,7 @@ const api=()=>window.pywebview&&window.pywebview.api;
 function hue(s){let h=0;for(const ch of s)h=(h*31+ch.charCodeAt(0))>>>0;return 'hsl('+(h%360)+',75%,72%)';}
 function line(m){
   const d=document.createElement('div'); d.className='ln'+(m.s==='sys'?' sys':'');
-  const b=document.createElement('span'); b.className='b '+m.s; b.textContent=m.s==='cz'?'치지직':m.s==='yt'?'YT':'알림'; d.appendChild(b);
+  const b=document.createElement('span'); b.className='b '+m.s; b.textContent=m.s==='cz'?'치지직':m.s==='yt'?'유튜브':'알림'; d.appendChild(b);
   if(m.n){const n=document.createElement('span'); n.className='nk'; n.textContent=m.n; n.style.color=m.c||hue(m.n); d.appendChild(n);}
   if(m.a){const a=document.createElement('span'); a.className='amt'; a.textContent=m.a; d.appendChild(a);}
   for(const p of (m.p||[])){
@@ -743,8 +1009,8 @@ ov.add=function(arr,fresh){ for(const m of arr) list.appendChild(line(m)); ov.tr
 ov.ah={on:false,sec:15,t:null};
 ov.ahArm=function(){ clearTimeout(ov.ah.t); ov.ah.t=null; H.classList.remove('idle');
   if(ov.ah.on && ov.mode==='view') ov.ah.t=setTimeout(()=>{ ov.ah.t=null; if(ov.ah.on && ov.mode==='view') H.classList.add('idle'); }, ov.ah.sec*1000); };
-ov.toast=function(t){ const e=document.getElementById('toast'); e.textContent=t; e.classList.add('on');
-  clearTimeout(ov._tt); ov._tt=setTimeout(()=>e.classList.remove('on'),2800); };
+ov.toast=function(t,ms,warn){ const e=document.getElementById('toast'); e.textContent=t; e.classList.add('on'); e.classList.toggle('warn',!!warn);
+  clearTimeout(ov._tt); ov._tt=setTimeout(()=>e.classList.remove('on'),ms||2800); };
 ov.trim=function(){ while(list.children.length>ov.max) list.removeChild(list.firstChild); };
 ov.sys=function(text,ms){ const d=line({s:'sys',p:[text]}); list.appendChild(d); ov.trim(); if(ms) setTimeout(()=>d.remove(),ms); };
 ov.cfg=function(c){ const on=!!c.auto_hide, sec=Math.max(5,Math.min(600,+c.auto_hide_sec||15));
@@ -819,7 +1085,7 @@ class SettingsApi:
         a = self._app
         return {"cfg": a.cfg, "errors": {str(k): v for k, v in a.hk_errors.items() if k in HK_KEYS},
                 "perr": sorted(k - PRESET_HID for k in a.hk_errors if k > PRESET_HID),
-                "mods": list(PRESET_MODS), "rect": a.get_rect(), "st": a.src_state}
+                "mods": list(PRESET_MODS), "rect": a.get_rect(), "st": a.status_snapshot(), "ver": APP_VERSION}
 
     # ---- 프리셋 / 최근 본 방송 / 지금 방송 중
     def save_preset(self, name):
@@ -846,7 +1112,23 @@ class SettingsApi:
         return self._app.live_connect(plat, item)
 
     def get_status(self):
-        return self._app.src_state
+        return self._app.status_snapshot()
+
+    def disconnect(self, plat):
+        return self._app.disconnect(plat)
+
+    def logout(self, plat):
+        return self._app.logout(plat)
+
+    def check_update(self):
+        self._app.update_force.set()
+        return True
+
+    def open_release(self):
+        url = (self._app.update or {}).get("url") or RELEASES_URL
+        if url.startswith("https://github.com/" + REPO):
+            os.startfile(url)
+        return True
 
     def get_rect(self):
         return self._app.get_rect()
@@ -941,6 +1223,7 @@ class SettingsApi:
 class App:
     def __init__(self):
         self.cfg = load_config()
+        self.t0 = time.monotonic()
         self.events = queue.Queue()
         self.hk = HotkeyThread(self.events)
         self.hk.start()
@@ -957,8 +1240,19 @@ class App:
         self.ov_ready = False
         self.login_wins = {}
         self.src_url = {"cz": "", "yt": ""}
-        self.src_state = {"cz": {"url": "", "logged": None, "ok": None, "msg": ""},
-                          "yt": {"url": "", "logged": None, "ok": None, "msg": ""}}
+        self.src_state = {p: {"url": "", "logged": None, "ok": None, "msg": "", "conn": "off", "reason": "", "name": ""}
+                          for p in ("cz", "yt")}
+        # 연결 감시: 페이지 응답/채팅 읽기/새 채팅/보내기 실패를 보고 끊기면 다시 연결
+        self.wd = {p: {"nav_t": time.monotonic(), "msg_t": time.monotonic(), "fail": 0, "bad_since": None,
+                       "retry_at": None, "backoff": 0, "ok_since": None, "send_fail": 0} for p in ("cz", "yt")}
+        self.acct = {"cz": None, "yt": None}     # 계정 로그인 상태 (True/False/None=모름)
+        self.cookie_ready = threading.Event()
+        self.update = {"state": "idle"}
+        self.update_force = threading.Event()
+        self.quitting = False
+        self.cookie_lock = threading.Lock()
+        self._nv_saved = None
+        self.tray = Tray(self)
         self.src_shown = {"cz": False, "yt": False}
         self.src_hwnd = {}
         self.sending = threading.Lock()
@@ -971,10 +1265,12 @@ class App:
         self.live_lock = threading.Lock()
 
         # 치지직 주소
-        cz = normalize_chzzk(self.cfg.get("chzzk_input"))
+        cz = normalize_chzzk(self.cfg.get("chzzk_input")) if self.cfg.get("cz_enabled") else ""
         self.src_url["cz"] = cz or ""
         # 유튜브: 영상 ID면 바로, 채널이면 방송 중인 영상을 찾은 뒤 엶
         kind, val = parse_youtube(self.cfg.get("youtube_input"))
+        if not self.cfg.get("yt_enabled"):
+            kind, val = "none", None
         if kind == "video":
             self.src_url["yt"] = yt_chat_url(val)
         self.yt_kind, self.yt_val = kind, val
@@ -992,6 +1288,7 @@ class App:
                 f"{APP_ID}-원본-{PLAT_NAME[p]}", url=url or None, html=None if url else BLANK_HTML,
                 js_api=SourceApi(self, p), width=440, height=760, x=self.off_x, y=self.off_y, focus=False)
             self.src_state[p]["url"] = url
+            self.src_state[p]["conn"] = "connecting" if url else "off"
         # '지금 방송 중' 목록을 불러올 도우미 창 두 개 (가벼운 페이지, 화면 밖)
         self.hp = {}
         for p in ("cz", "yt"):
@@ -999,12 +1296,17 @@ class App:
                 f"{APP_ID}-도우미-{PLAT_NAME[p]}", url=HELPER_URL[p], width=320, height=240,
                 x=self.off_x, y=self.off_y + 800, focus=False)
         self.settings = webview.create_window(
-            APP_NAME + " - 설정", html=SETTINGS_HTML, js_api=SettingsApi(self),
-            width=540, height=900, resizable=True)
+            f"채팅 오버레이 v{APP_VERSION} - 설정", html=SETTINGS_HTML, js_api=SettingsApi(self),
+            width=560, height=760, resizable=True, min_size=(480, 560), background_color="#111318")
         self.overlay.events.loaded += self._on_loaded
         for p in ("cz", "yt"):
             self.src[p].events.loaded += (lambda p=p: self._src_loaded(p))
             self.hp[p].events.loaded += (lambda p=p: self._stash(self.hp[p], "hp" + p))
+        self.settings.events.closing += self._settings_closing
+        # 숨은 창(원본/도우미/오버레이)은 실수로 닫히지 않게 (Alt+F4 등). 종료할 때만 닫힘
+        for nm, w in (("cz", self.src["cz"]), ("yt", self.src["yt"]), ("hpcz", self.hp["cz"]),
+                      ("hpyt", self.hp["yt"]), ("overlay", self.overlay)):
+            w.events.closing += (lambda nm=nm: self._guard_close(nm))
         self.settings.events.closed += self.quit
 
     # ---------------- 공통
@@ -1028,8 +1330,9 @@ class App:
         if not self.ov_ready:
             return
         try:
+            # 결과를 기다리지 않고 바로 넘김 (pywebview의 evaluate_js는 브라우저가 죽으면 끝없이 기다려서)
             with self.js_lock:
-                self.overlay.evaluate_js(code)
+                self._ui(lambda f: f.webview.ExecuteScriptAsync(code) and True)
         except Exception as e:  # noqa
             log(f"오버레이 스크립트 오류: {e!r}")
 
@@ -1040,6 +1343,10 @@ class App:
         threading.Thread(target=self._src_loop, daemon=True).start()
         threading.Thread(target=self._yt_resolver, daemon=True).start()
         threading.Thread(target=self._live_loop, daemon=True).start()
+        threading.Thread(target=self._cookie_loop, daemon=True).start()
+        threading.Thread(target=self._update_loop, daemon=True).start()
+        self.tray.start()
+        self.refresh_names_async()
         if not self.cfg.get("recent"):
             self.record_recent_async()
         if os.environ.get("CCO3_DEBUG"):
@@ -1087,6 +1394,29 @@ class App:
                     elif cmd.startswith("liveconnect "):
                         _, p, i = cmd.split()
                         log(f"[debug] liveconnect -> {self.live_connect(p, self.live[p]['items'][int(i)])}")
+                    elif cmd.startswith("break "):     # 감시 테스트: 원본 페이지를 엉뚱한 곳으로 보냄
+                        p = cmd.split()[1]
+                        self._ui(lambda f: f.webview.CoreWebView2.Navigate("https://example.invalid/"), self.src[p])
+                    elif cmd.startswith("freeze "):    # 감시 테스트: 읽기 스크립트를 멈춘 것처럼
+                        p = cmd.split()[1]
+                        self._exec_js(self.src[p], "for (let i = 0; i < 100000; i++) clearInterval(i); window.__src && (window.__src.beat = 1); 1")
+                    elif cmd.startswith("disconnect "):
+                        log(f"[debug] disconnect -> {self.disconnect(cmd.split()[1])}")
+                    elif cmd.startswith("apply "):
+                        p = cmd.split()[1]
+                        log(f"[debug] apply -> {self.set_source(p, self.cfg['chzzk_input' if p == 'cz' else 'youtube_input'])}")
+                    elif cmd.startswith("tray "):
+                        self.tray.command(int(cmd.split()[1]))
+                    elif cmd == "settings close":
+                        self._ui(lambda f: f.Close(), self.settings)
+                    elif cmd == "update":
+                        self.update_force.set()
+                    elif cmd == "status":
+                        log(f"[debug] status -> {json.dumps(self.status_snapshot(), ensure_ascii=False)}")
+                    elif cmd == "cookies":
+                        log(f"[debug] cookies -> {self._cookie_tick()}")
+                    elif cmd.startswith("sjs "):       # 설정창에서 스크립트
+                        log(f"[debug] sjs -> {str(self.settings.evaluate_js(cmd[4:]))[:1500]}")
                     elif cmd.startswith("mode "):
                         self.set_mode(cmd.split()[1])
                     elif cmd.startswith("js "):
@@ -1208,32 +1538,150 @@ class App:
             return
         code = SOURCE_JS.replace("__P__", json.dumps(p)).replace("__N__", str(int(self.cfg["max_lines"])))
         try:
-            r = self.src[p].evaluate_js(code)
+            r = self._exec_js(self.src[p], code, timeout=8)
             if r == "ok":
                 log(f"{p}: 읽기 스크립트 넣음")
         except Exception as e:  # noqa
             log(f"{p}: 스크립트 주입 오류 {e!r}")
 
-    def _src_loop(self):
-        """페이지가 새로 고쳐지거나 이동해도 읽기 스크립트가 늘 들어 있게."""
-        while True:
-            time.sleep(2.5)
-            for p in ("cz", "yt"):
-                if not self.src_url[p] or self.src[p].native is None:
-                    continue
-                try:
-                    has = self.src[p].evaluate_js("!!window.__src && location.href.indexOf('http') === 0")
-                    if not has:
-                        href = self.src[p].evaluate_js("location.href")
-                        if href and str(href).startswith("http"):
-                            self._inject(p)
-                except Exception as e:  # noqa
-                    log(f"{p}: 확인 오류 {e!r}")
+    PROBE_JS = ("(window.__src ? {s: 1, ok: window.__src.ok, b: Date.now() - (window.__src.beat || 0), href: location.href}"
+                " : {s: 0, href: String(location.href)})")
+    BACKOFF = (5, 15, 30, 60, 120, 300)
+    QUIET_RELOAD = 15 * 60      # 새 채팅이 이만큼 없으면 조용히 새로고침
+    BAD_GRACE = 45              # 페이지를 연 뒤 이만큼 지나도 채팅을 못 읽으면 '끊김'
 
-    def _navigate(self, p, url):
+    def _src_loop(self):
+        """연결 감시: 읽기 스크립트가 늘 들어 있게 + 끊기면 점점 간격을 늘려 가며 다시 연결."""
+        n = 0
+        while not self.quitting:
+            time.sleep(2.5)
+            n += 1
+            if n % 4 == 0:
+                self._check_browser()
+            for p in ("cz", "yt"):
+                try:
+                    self._watch(p)
+                except Exception as e:  # noqa
+                    log(f"{p}: 감시 오류 {e!r}")
+
+    def _check_browser(self):
+        """내장 브라우저(WebView2) 자체가 죽으면 새로고침으로는 못 살려서, 프로그램을 다시 시작."""
+        try:
+            self._exec_js(self.hp["cz"], "1", timeout=6)
+            self._wv_dead = 0
+        except Exception as e:  # noqa
+            if self.hp["cz"].native is None:
+                return
+            self._wv_dead = getattr(self, "_wv_dead", 0) + 1
+            log(f"내장 브라우저 응답 없음 {self._wv_dead}: {e!r}"[:200])
+            if self._wv_dead >= 3:
+                self.restart_self()
+
+    def restart_self(self):
+        if getattr(self, "_restarting", False):
+            return
+        if os.environ.get("CCO3_RESTARTED") and time.monotonic() - self.t0 < 180:
+            if not getattr(self, "_restart_warned", False):
+                self._restart_warned = True
+                log("내장 브라우저가 또 멈춤 → 자동 재시작 안 함")
+                self.notice("⚠ 내장 브라우저가 멈췄어요 — 트레이에서 종료 후 다시 켜 주세요", ms=15000)
+            return
+        self._restarting = True
+        log("내장 브라우저가 멈춤 → 프로그램 다시 시작")
+        self.notice("⚠ 내장 브라우저가 멈춰서 프로그램을 다시 시작할게요", ms=4000)
+        try:
+            env = dict(os.environ, CCO3_RESTARTED="1", PYINSTALLER_RESET_ENVIRONMENT="1")
+            args = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
+            subprocess.Popen(args, env=env, close_fds=True, creationflags=0x00000008 | 0x00000200)
+        except Exception as e:  # noqa
+            log(f"다시 시작 실패: {e!r}")
+        time.sleep(1)
+        self.quit(save_cookies=False)
+
+    def _watch(self, p):
+        st, w = self.src_state[p], self.wd[p]
+        now = time.monotonic()
+        url = self.src_url[p]
+        if not url or self.src[p].native is None:
+            if st["conn"] != "off":
+                st.update(conn="off", reason="")
+            w["retry_at"] = None
+            return
+        if st["conn"] == "lost" and w["retry_at"]:
+            if now >= w["retry_at"]:
+                log(f"{p}: 다시 연결 시도 ({st['reason']})")
+                w["retry_at"] = None
+                self._navigate(p, url, keep_lost=True)
+            return
+        try:
+            r = self._exec_js(self.src[p], self.PROBE_JS, timeout=6) or {}
+            w["fail"] = 0
+        except Exception as e:  # noqa
+            w["fail"] += 1
+            log(f"{p}: 페이지 확인 실패 {w['fail']} {e!r}"[:200])
+            if w["fail"] >= 3:
+                self._lost(p, "페이지 응답 없음")
+            return
+        good, reason = False, ""
+        if not r.get("s"):
+            if str(r.get("href") or "").startswith("http"):
+                self._inject(p)
+            reason = "채팅 페이지가 안 열림"
+        elif (r.get("b") or 0) > 30000:
+            reason = "채팅 감시가 멈춤"
+        elif r.get("ok") is not True:
+            reason = "채팅을 못 읽음"
+        else:
+            good = True
+        if good:
+            w["bad_since"] = None
+            if st["conn"] != "ok":
+                was_lost = st["conn"] == "lost"
+                st.update(conn="ok", reason="")
+                w["ok_since"] = now
+                if was_lost:
+                    log(f"{p}: 다시 연결됨")
+                    self.notice(f"✓ {PLAT_NAME[p]} 다시 연결됐어요", warn=False, ms=4000)
+            elif w["ok_since"] and now - w["ok_since"] > 120:
+                w["backoff"] = 0
+            if now - max(w["msg_t"], w["nav_t"]) > self.QUIET_RELOAD:
+                log(f"{p}: 새 채팅이 {self.QUIET_RELOAD // 60}분 동안 없어서 새로고침")
+                self._navigate(p, url)
+            return
+        if w["bad_since"] is None:
+            w["bad_since"] = now
+        if now - w["bad_since"] > 20 and now - w["nav_t"] > self.BAD_GRACE:   # 잠깐 새로고침 정도는 봐 줌
+            self._lost(p, reason)
+
+    def _lost(self, p, reason):
+        st, w = self.src_state[p], self.wd[p]
+        if st["conn"] == "lost" and w["retry_at"]:
+            return
+        first = st["conn"] != "lost"
+        delay = self.BACKOFF[min(w["backoff"], len(self.BACKOFF) - 1)]
+        w["backoff"] += 1
+        w.update(retry_at=time.monotonic() + delay, bad_since=None, fail=0, ok_since=None, send_fail=0)
+        st.update(conn="lost", reason=reason)
+        log(f"{p}: 연결 끊김 ({reason}) → {delay}초 뒤 다시 연결")
+        if first:
+            self.notice(f"⚠ {PLAT_NAME[p]} 연결 끊김 ({reason}) — 다시 연결할게요")
+
+    def notice(self, text, warn=True, ms=8000, line=True):
+        """오버레이에 알림 (보이기/숨기기 상태는 그대로 둠)."""
+        self._ov_js(f"ov.toast({json.dumps(text)}, {int(ms)}, {'true' if warn else 'false'})")
+        if line and warn:
+            self._ov_js(f"ov.sys({json.dumps(text)}, 20000)")
+
+    def _navigate(self, p, url, keep_lost=False):
         self.src_url[p] = url or ""
         st = self.src_state[p]
         st.update(url=url or "", logged=None, ok=None)
+        if not url:
+            st.update(conn="off", reason="")
+        elif not (keep_lost and st["conn"] == "lost"):
+            st.update(conn="connecting", reason="")
+        now = time.monotonic()
+        self.wd[p].update(nav_t=now, msg_t=now, bad_since=None, fail=0)
         win = self.src[p]
 
         def nav(f):
@@ -1242,7 +1690,9 @@ class App:
             else:
                 f.webview.CoreWebView2.NavigateToString(BLANK_HTML)
             return True
-        if win.native is not None and self._ui(nav, win):
+        if win.native is not None:
+            if not self._ui(nav, win):     # 내장 브라우저가 죽은 경우: load_url은 끝없이 기다리므로 쓰지 않음
+                log(f"{p}: 페이지 이동 실패 (내장 브라우저 응답 없음)")
             return
         if url:
             win.load_url(url)
@@ -1250,6 +1700,7 @@ class App:
             win.load_html(BLANK_HTML)
 
     def on_msgs(self, p, msgs, init=False):
+        self.wd[p]["msg_t"] = time.monotonic()
         # 페이지를 다시 불러올 때 다시 들어오는 '처음 N줄'은 이미 보여 준 것이면 뺌
         seen = {(h["s"], h["n"], json.dumps(h["p"], ensure_ascii=False)) for h in self.history} if init else set()
         out = []
@@ -1272,16 +1723,81 @@ class App:
             self.src_state[p]["logged"] = st.get("logged")
             self.src_state[p]["ok"] = st.get("ok")
             log(f"{p}: 상태 {st}")
+            if st.get("logged") is True:
+                self.set_acct(p, True)
+            elif st.get("logged") is False and st.get("ok") and self.acct[p] is not False:
+                self.live_force.set()   # 정말 풀렸는지 계정 쪽에서 다시 확인
+
+    def set_acct(self, p, logged):
+        """계정 로그인 상태 반영. 로그인돼 있던 게 풀리면 오버레이에 알림."""
+        if logged is None:
+            return
+        self.acct[p] = bool(logged)
+        key = p + "_was_logged"
+        if logged:
+            if not self.cfg.get(key):
+                self.cfg[key] = True
+                save_config(self.cfg)
+        elif self.cfg.get(key):
+            self.cfg[key] = False
+            save_config(self.cfg)
+            log(f"{p}: 로그인 풀림")
+            self.notice(f"⚠ {PLAT_NAME[p]} 로그인 풀림 — 설정 > 계정에서 다시 로그인", ms=12000)
+
+    def status_snapshot(self):
+        src = {}
+        for p in ("cz", "yt"):
+            d = dict(self.src_state[p])
+            d["enabled"] = bool(self.cfg.get(p + "_enabled"))
+            d["input"] = self.cfg.get("chzzk_input" if p == "cz" else "youtube_input", "")
+            d["acct"] = self.acct[p]
+            src[p] = d
+        return {"src": src, "vis": self.visible, "upd": dict(self.update, cur=current_version()),
+                "hk": self.cfg["toggle_hotkey"]}
+
+    def refresh_names_async(self):
+        threading.Thread(target=self._refresh_names, daemon=True).start()
+
+    def _refresh_names(self):
+        try:
+            self.src_state["cz"]["name"] = chzzk_name(chzzk_id(self.cfg.get("chzzk_input", ""))) or ""
+        except Exception as e:  # noqa
+            log(f"이름 오류(cz): {e!r}")
+        try:
+            path, name = yt_info(self.cfg.get("youtube_input", ""))
+            self.src_state["yt"]["name"] = name or path or ""
+        except Exception as e:  # noqa
+            log(f"이름 오류(yt): {e!r}")
+
+    def disconnect(self, p):
+        """그 플랫폼 채팅만 오버레이에서 빼고 불러오기를 멈춤. 주소는 남겨 둠."""
+        if p not in ("cz", "yt"):
+            return {"ok": False, "msg": "?"}
+        with self.src_lock:
+            self.cfg[p + "_enabled"] = False
+            save_config(self.cfg)
+            if p == "yt":
+                self.yt_kind, self.yt_val = "none", None   # 방송 자동 찾기도 멈춤
+            self._navigate(p, "")
+            self.src_state[p]["msg"] = ""
+            self.wd[p].update(retry_at=None, backoff=0)
+        log(f"{p}: 연결 해제")
+        self._ov_js(f"ov.sys({json.dumps(PLAT_NAME[p] + ': 연결 해제')}, 4000)")
+        return {"ok": True, "msg": "연결 해제됨 — 주소는 남아 있어요. [적용]을 누르면 다시 연결돼요."}
 
     def set_source(self, p, text, record=True):
         with self.src_lock:
             r = self._set_source(p, text)
         if record and r.get("ok"):
             self.record_recent_async()
+        if r.get("ok"):
+            self.refresh_names_async()
         return r
 
     def _set_source(self, p, text):
         text = (text or "").strip()
+        self.cfg[p + "_enabled"] = True
+        self.wd[p].update(retry_at=None, backoff=0)
         if p == "cz":
             url = normalize_chzzk(text)
             if url is None:
@@ -1387,6 +1903,16 @@ class App:
                 log(f"보내기 오류({p}): {e!r}")
                 r = "error"
         log(f"보내기 {p}: {r}")
+        w = self.wd.get(p)
+        if w is not None:
+            if r in ("noscript", "noinput", "insertfail", "stuck", "error"):
+                w["send_fail"] += 1
+                if w["send_fail"] >= 2:
+                    self._lost(p, "보내기 실패")
+            elif r == "ok":
+                w["send_fail"] = 0
+            if r == "nologin":
+                self.live_force.set()
         msgs = {
             "ok": None,
             "nosource": f"{name} 주소가 설정되지 않았어요.",
@@ -1682,6 +2208,7 @@ class App:
                         continue
                 res[p] = self.set_source(p, v, record=False)
         self.record_recent_async()
+        self.refresh_names_async()
         return res
 
     def _label(self, x):
@@ -1775,6 +2302,14 @@ class App:
     # ---------------- 지금 방송 중 (치지직 팔로우 / 유튜브 구독)
     def _exec_js(self, win, code, timeout=10):
         """pywebview를 거치지 않고 WebView2에서 바로 실행 (robots.txt 같은 글자 페이지에서도 되게)."""
+        return self._await_str_task(win, lambda f: f.webview.ExecuteScriptAsync(code), timeout)
+
+    def _cdp_call(self, win, method, params, timeout=8):
+        """DevTools 명령 (쿠키 읽기/쓰기 등) 결과를 기다림."""
+        return self._await_str_task(
+            win, lambda f: f.webview.CoreWebView2.CallDevToolsProtocolMethodAsync(method, json.dumps(params)), timeout)
+
+    def _await_str_task(self, win, start, timeout):
         from System import Action, String
         from System.Threading.Tasks import Task
         done, res = threading.Event(), {}
@@ -1789,7 +2324,9 @@ class App:
             except Exception as e:  # noqa
                 res["e"] = repr(e)
             done.set()
-        self._ui(lambda f: f.webview.ExecuteScriptAsync(code).ContinueWith(Action[Task[String]](cb)), win)
+        if win.native is None:
+            raise RuntimeError("window not ready")
+        self._ui(lambda f: start(f).ContinueWith(Action[Task[String]](cb)), win)
         if not done.wait(timeout):
             raise TimeoutError("script timeout")
         if "e" in res:
@@ -1817,22 +2354,178 @@ class App:
                 return v if isinstance(v, dict) else {"err": "결과 없음"}
         return {"err": "시간 초과"}
 
-    def _settings_iconic(self):
+    def _settings_hwnd(self):
         h = self.src_hwnd.get("settings")
-        if not h:
+        if not h or not user32.IsWindow(h):
             h = int(self._ui(lambda f: f.Handle.ToInt64(), self.settings) or 0)
-            if not h:
-                return False
-            self.src_hwnd["settings"] = h
-        return bool(user32.IsIconic(h))
+            if h:
+                self.src_hwnd["settings"] = h
+        return h
+
+    def _settings_active(self):
+        h = self._settings_hwnd()
+        return bool(h and user32.IsWindowVisible(h) and not user32.IsIconic(h))
+
+    def _guard_close(self, nm):
+        if self.quitting:
+            return True
+        log(f"창 닫기 막음: {nm}")
+        return False
+
+    def _settings_closing(self):
+        """설정창 X: 끄지 않고 트레이로 숨김."""
+        if self.quitting:
+            return True
+        threading.Thread(target=self.hide_settings, daemon=True).start()
+        return False
+
+    def hide_settings(self):
+        try:
+            self.settings.hide()
+        except Exception as e:  # noqa
+            log(f"설정창 숨기기 오류: {e!r}")
+        log("설정창 → 트레이")
+        if not self.cfg.get("tray_tip_shown"):
+            self.cfg["tray_tip_shown"] = True
+            save_config(self.cfg)
+            self.tray.balloon("채팅 오버레이는 계속 실행 중", "트레이 아이콘을 누르면 설정창이 다시 열려요. 끄려면 오른쪽 클릭 → 종료.")
+
+    def show_settings(self):
+        try:
+            self.settings.show()
+            h = self._settings_hwnd()
+            if h:
+                if user32.IsIconic(h):
+                    user32.ShowWindow(h, 9)   # SW_RESTORE
+                force_foreground(h)
+        except Exception as e:  # noqa
+            log(f"설정창 열기 오류: {e!r}")
+
+    # ---------------- 로그인 유지 (네이버 쿠키)
+    NAVER_URLS = ["https://nid.naver.com/", "https://chzzk.naver.com/", "https://www.naver.com/",
+                  "https://api.chzzk.naver.com/"]
+    NID_KEEP = ("NID_AUT", "NID_SES", "NID_JKL")
+    NV_BACKUP = "login_nv.bin"
+
+    def _cookie_loop(self):
+        for _ in range(120):     # 도우미 창(치지직)이 열릴 때까지
+            if self.src_hwnd.get("hpcz") or self.quitting:
+                break
+            time.sleep(0.5)
+        try:
+            self._cookie_tick(startup=True)
+        except Exception as e:  # noqa
+            log(f"로그인 쿠키 확인 오류: {e!r}")
+        finally:
+            self.cookie_ready.set()
+        while not self.quitting:
+            time.sleep(60)
+            try:
+                self._cookie_tick()
+            except Exception as e:  # noqa
+                log(f"로그인 쿠키 확인 오류: {e!r}")
+
+    def _set_cookie(self, win, c, expires):
+        prm = {"name": c["name"], "value": c["value"], "domain": c["domain"], "path": c.get("path") or "/",
+               "secure": bool(c.get("secure")), "httpOnly": bool(c.get("httpOnly")), "expires": expires}
+        if c.get("sameSite"):
+            prm["sameSite"] = c["sameSite"]
+        return self._cdp_call(win, "Network.setCookie", prm)
+
+    def _cookie_tick(self, startup=False):
+        """네이버 로그인 쿠키를 '브라우저 끄면 사라짐'에서 30일짜리로 바꿔 두고, 암호화해서 백업.
+        '로그인 상태 유지'를 안 켰거나 강제 종료돼도 다음에 켤 때 다시 로그인 안 해도 되게."""
+        win = self.hp["cz"]
+        with self.cookie_lock:
+            r = self._cdp_call(win, "Network.getCookies", {"urls": self.NAVER_URLS}) or {}
+            nid = [c for c in r.get("cookies", []) if c.get("name") in self.NID_KEEP
+                   and str(c.get("domain", "")).lstrip(".").endswith("naver.com")]
+            if any(c["name"] == "NID_AUT" for c in nid):
+                exp = time.time() + 30 * 86400
+                conv = [c["name"] for c in nid if c.get("session")]
+                for c in nid:
+                    if c.get("session"):
+                        self._set_cookie(win, c, exp)
+                if conv:
+                    log(f"네이버 로그인 쿠키 유지로 바꿈: {conv}")
+                slim = sorted(({k: c.get(k) for k in ("name", "value", "domain", "path", "secure", "httpOnly", "sameSite")}
+                               for c in nid), key=lambda c: (c["name"], c["domain"]))
+                if slim != self._nv_saved:
+                    save_secret(self.NV_BACKUP, slim)
+                    self._nv_saved = slim
+                return "ok"
+            if startup and self.cfg.get("cz_was_logged"):
+                bk = load_secret(self.NV_BACKUP)
+                if isinstance(bk, list) and any(isinstance(c, dict) and c.get("name") == "NID_AUT" for c in bk):
+                    exp = time.time() + 30 * 86400
+                    for c in bk:
+                        if isinstance(c, dict) and c.get("name") in self.NID_KEEP:
+                            self._set_cookie(win, c, exp)
+                    log("네이버 로그인 쿠키 복원함 (백업에서)")
+                    if self.src_url["cz"]:
+                        self._navigate("cz", self.src_url["cz"])
+                    return "restored"
+            return "none"
+
+    def logout(self, p):
+        if p not in ("cz", "yt"):
+            return {"ok": False, "msg": "?"}
+        doms = ("naver.com",) if p == "cz" else ("google.com", "youtube.com", "google.co.kr")
+        self.cfg[p + "_was_logged"] = False     # 직접 로그아웃한 건 '풀림' 알림 안 띄움
+        save_config(self.cfg)
+        n = 0
+        try:
+            with self.cookie_lock:
+                win = self.hp[p]
+                r = self._cdp_call(win, "Network.getAllCookies", {}) or {}
+                for c in r.get("cookies", []):
+                    d = str(c.get("domain", "")).lstrip(".")
+                    if any(d == x or d.endswith("." + x) for x in doms):
+                        self._cdp_call(win, "Network.deleteCookies",
+                                       {"name": c["name"], "domain": c["domain"], "path": c.get("path") or "/"})
+                        n += 1
+                if p == "cz":
+                    drop_secret(self.NV_BACKUP)
+                    self._nv_saved = None
+        except Exception as e:  # noqa
+            log(f"로그아웃 오류({p}): {e!r}")
+            return {"ok": False, "msg": f"로그아웃 중 오류: {e}"}
+        self.acct[p] = False
+        log(f"{p}: 로그아웃 (쿠키 {n}개 삭제)")
+        if self.src_url[p]:
+            self._navigate(p, self.src_url[p])
+        self.live_force.set()
+        return {"ok": True, "msg": "로그아웃했어요"}
+
+    # ---------------- 새 버전 확인
+    def _update_loop(self):
+        time.sleep(6)
+        while not self.quitting:
+            self.update = {"state": "checking"}
+            try:
+                tag, url = check_latest()
+                cur = current_version()
+                if tag and ver_tuple(tag) > ver_tuple(cur):
+                    self.update = {"state": "new", "ver": tag.lstrip("vV"), "url": url}
+                    log(f"새 버전 있음: {tag} (지금 {cur})")
+                else:
+                    self.update = {"state": "latest", "ver": tag.lstrip("vV")}
+                    log(f"새 버전 확인: 최신 ({tag}, 지금 {cur})")
+            except Exception as e:  # noqa
+                self.update = {"state": "error"}
+                log(f"새 버전 확인 오류: {e!r}")
+            self.update_force.wait(24 * 3600)
+            self.update_force.clear()
 
     def _live_loop(self):
         """2분마다(설정창이 열려 있을 때) + [새로고침]을 누르면 목록을 새로 불러옴."""
         time.sleep(4)
-        while True:
+        self.cookie_ready.wait(30)      # 로그인 쿠키 복원이 끝난 뒤에 확인
+        while not self.quitting:
             try:
                 force = self.live_force.wait(1.0)
-                if force or (time.monotonic() - self.live_t > 120 and not self._settings_iconic()):
+                every = 120 if self._settings_active() else 600   # 설정창을 안 볼 땐 10분마다 (로그인 확인 겸)
+                if force or time.monotonic() - self.live_t > every:
                     self.live_force.clear()
                     self.refresh_live_now()
             except Exception as e:  # noqa
@@ -1878,6 +2571,8 @@ class App:
                 r["items"] = items
                 r["t"] = time.time()
                 self.live[p] = r
+                if isinstance(r.get("login"), bool) and not r.get("err"):
+                    self.set_acct(p, r["login"])
                 log(f"방송 목록 {p}: login={r.get('login')} {len(items)}개 "
                     f"{'feed=' + str(r.get('feed')) + ' guide=' + str(r.get('guide')) if p == 'yt' else ''} "
                     f"{r.get('note') or ''} {r.get('err') or ''}")
@@ -1969,6 +2664,8 @@ class App:
         def closed():
             self.login_wins.pop(p, None)
             self.live_force.set()   # 로그인했으면 방송 목록도 다시
+            if p == "cz":
+                threading.Thread(target=lambda: (time.sleep(1), self._cookie_tick()), daemon=True).start()
             targets = ("cz",) if p == "cz" else ("yt",)
             for t in targets:
                 if self.src_url[t]:
@@ -1976,10 +2673,20 @@ class App:
         win.events.loaded += loaded
         win.events.closed += closed
 
-    def quit(self):
+    def quit(self, save_cookies=True):
+        if self.quitting:
+            return
+        self.quitting = True
+        log("종료")
         try:
             save_config(self.cfg)
+            try:
+                if save_cookies:
+                    self._cookie_tick()
+            except Exception as e:  # noqa
+                log(f"종료 때 쿠키 저장 오류: {e!r}")
         finally:
+            self.tray.remove()
             for w in list(webview.windows):
                 try:
                     w.destroy()
@@ -1987,193 +2694,332 @@ class App:
                     pass
 
 
-SETTINGS_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
-body{font:13px 'Malgun Gothic',sans-serif;margin:0;padding:12px 16px;background:#f6f7f9;color:#222}
-h1{font-size:17px;margin:4px 0 10px}
-fieldset{border:1px solid #d5d8de;border-radius:8px;margin:0 0 10px;padding:8px 12px;background:#fff;min-width:0}
-legend{font-weight:bold;padding:0 4px}
-.row{display:flex;align-items:center;gap:8px;margin:6px 0}
-.row label{width:120px;flex:none}
-input[type=text]{flex:1;padding:5px 6px;border:1px solid #bbb;border-radius:4px;min-width:0}
-input[type=range]{flex:1}
-button{padding:5px 10px;border:1px solid #aaa;border-radius:4px;background:#fff;cursor:pointer;white-space:nowrap}
-button:hover{background:#eef}
-.key{min-width:120px;text-align:center;border:1px solid #bbb;border-radius:4px;padding:4px 6px;background:#fafafa}
-.key.cap{background:#fff4c2;border-color:#e0b000}
-.hint{color:#666;font-size:12px;line-height:1.5}
-.err{color:#c00;font-size:12px}.ok{color:#080;font-size:12px}
-.val{width:44px;text-align:right}
-.tag{display:inline-block;font-size:11px;font-weight:bold;padding:0 6px;border-radius:4px;margin-right:4px}
-.tcz{background:#00c896;color:#04150f}.tyt{background:#ff2b2b;color:#fff}
-.st{font-size:12px}
-.sub{display:flex;align-items:center;gap:8px;margin:8px 0 4px;font-size:13px}
-.lvh{font-size:12px;font-weight:bold;margin:6px 0 2px}
-.lst{max-height:190px;overflow:auto;border:1px solid #e3e5e9;border-radius:6px;background:#fcfcfd}
-.it{display:flex;gap:6px;align-items:center;padding:4px 6px;border-bottom:1px solid #f0f1f3;cursor:pointer;font-size:12px}
-.it:last-child{border-bottom:none}.it:hover{background:#eef5ff}.it.cur{background:#e3fbf2}
-.it .no{width:14px;color:#888;font-weight:bold;text-align:center;flex:none}
-.it .nm{font-weight:bold;white-space:nowrap;max-width:150px;overflow:hidden;text-overflow:ellipsis;flex:none}
-.it .ti{color:#555;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.it .vw{color:#d33;white-space:nowrap;flex:none}
-.it input[type=text]{flex:none;width:140px;padding:2px 4px}
-.sb{padding:1px 6px;font-size:12px}
-.empty{color:#888;padding:6px 8px;font-size:12px}
-hr{border:none;border-top:1px solid #e3e5e9;margin:10px 0 4px}
-select{padding:3px}
+SETTINGS_HTML = r"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><style>
+:root{--bg:#111318;--hd:#0E1014;--card:#1A1D24;--bd:#2A2E37;--bd2:#343944;--tx:#E8EAED;--sub:#C4C8CE;--mut:#9AA0A6;--cz:#00C896;--yt:#FF4E45;--ok:#7FE3C0;--warn:#FFB4A8;--amber:#FFC266}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--tx);font:13px 'Noto Sans KR','Malgun Gothic','맑은 고딕',system-ui,sans-serif;overflow:hidden}
+body{display:flex;flex-direction:column}
+button{font:inherit;cursor:pointer;color:var(--tx)}
+button:disabled{cursor:default}
+input,select{font:inherit;color:var(--tx)}
+::-webkit-scrollbar{width:10px}::-webkit-scrollbar-thumb{background:#2c313b;border-radius:6px;border:2px solid var(--bg)}::-webkit-scrollbar-track{background:transparent}
+header{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;background:var(--hd);border-bottom:1px solid var(--bd);flex:none}
+.brand{display:flex;align-items:center;gap:10px}
+.logo{width:26px;height:26px;border-radius:7px;background:var(--cz);display:flex;align-items:center;justify-content:center}
+h1{margin:0;font-size:15px;font-weight:700}
+.pill{font-size:11px;color:var(--mut);border:1px solid var(--bd);border-radius:999px;padding:2px 8px}
+.btn{background:#23272F;border:1px solid var(--bd2);border-radius:8px;padding:0 14px;height:36px;font-size:13px;white-space:nowrap}
+.btn:hover:not(:disabled){background:#2B303A}
+.btn.sm{height:30px;padding:0 10px;font-size:12px;border-radius:6px}
+.btn.pri{background:var(--cz);color:#0B0D10;border:0;font-weight:700}
+.btn.pri:hover{background:#1ED8A8}
+.btn.ytp{background:var(--yt);color:#0B0D10;border:0;font-weight:700}
+.btn.ghost{background:transparent;color:var(--ok);border-color:#2E5C4E}
+.btn.ghost:hover{background:#15261f}
+.btn.off{background:transparent;color:var(--warn);border-color:#5C2E2A}
+.btn.off:hover:not(:disabled){background:#2a1716}
+.btn.off:disabled{color:#5F6670;border-color:var(--bd)}
+.btn.plain{background:transparent;border:0;color:var(--mut);padding:0 6px}
+.btn.plain:hover{color:var(--tx)}
+#tgl{height:34px;padding:0 14px;font-size:12px}
+.cards{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:12px 18px;flex:none}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;min-width:0}
+.ch{display:flex;align-items:center;gap:8px;min-width:0}
+.bdg{font-size:11px;font-weight:700;border-radius:4px;padding:1px 6px;color:#0B0D10;white-space:nowrap;flex:none}
+.bdg.cz{background:var(--cz)}.bdg.yt{background:var(--yt)}
+.cn{font-size:12px;color:var(--sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cs{display:flex;gap:12px;font-size:12px;flex-wrap:wrap}
+.c-ok{color:var(--ok)}.c-mut{color:var(--mut)}.c-warn{color:var(--warn)}.c-amb{color:var(--amber)}
+nav{display:flex;gap:2px;padding:0 18px;border-bottom:1px solid var(--bd);flex:none}
+nav button{background:transparent;border:0;border-bottom:2px solid transparent;color:var(--mut);font-weight:500;font-size:13px;padding:10px 11px;min-height:42px}
+nav button:hover{color:var(--tx)}
+nav button.on{border-bottom-color:var(--cz);color:var(--tx);font-weight:700}
+main{flex:1;overflow:auto;padding:16px 18px}
+.pane{display:none;flex-direction:column;gap:14px}.pane.on{display:flex}
+.fld{display:flex;flex-direction:column;gap:6px}
+.lbl{font-size:12px;color:var(--sub);font-weight:500}
+.row{display:flex;gap:8px;align-items:center}
+.inp{flex:1;min-width:0;background:var(--hd);border:1px solid var(--bd);border-radius:8px;padding:0 12px;height:38px;font-size:13px;outline:none}
+.inp:focus{border-color:#3f8f76}
+.inp.num{flex:none;width:72px;text-align:center;padding:0 6px;height:32px}
+.msg{font-size:12px;min-height:0}.msg.ok{color:var(--ok)}.msg.err{color:var(--warn)}.msg.hint{color:var(--mut)}
+p.note{margin:0;font-size:12px;color:var(--mut);line-height:1.55}
+.box{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:10px}
+.box.dash{border-style:dashed;border-color:var(--bd2);flex-direction:row;align-items:center;justify-content:space-between}
+.sec{display:flex;align-items:center;justify-content:space-between;gap:8px}
+h2{margin:0;font-size:13px;font-weight:700}
+.list{display:flex;flex-direction:column;gap:6px}
+.it{display:flex;align-items:center;gap:10px;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:7px 10px;min-height:44px;text-align:left;width:100%}
+button.it:hover{border-color:#3a404c;background:#1e222a}
+.it.cur{border-color:#2E5C4E;background:#16241f}
+.it .mid{flex:1;min-width:0;display:flex;flex-direction:column}
+.it .nm{font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.it .ti{font-size:11px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.it .vw{font-size:11px;color:var(--mut);white-space:nowrap;flex:none}
+.it .acts{display:flex;gap:4px;flex:none}
+.it input.inp{height:30px}
+.empty{font-size:12px;color:var(--mut);padding:10px 12px;background:var(--card);border:1px dashed var(--bd);border-radius:8px}
+kbd{font-family:inherit;font-size:12px;color:var(--tx);background:var(--hd);border:1px solid var(--bd2);border-radius:6px;padding:4px 10px;white-space:nowrap}
+kbd.sm{font-size:11px;color:var(--sub);padding:2px 6px;border-radius:5px;min-width:74px;text-align:center}
+kbd.cap{border-color:#b08900;background:#2b2410;color:#ffd970}
+kbd.bad{border-color:#8a3a33;color:var(--warn)}
+.krow{display:flex;align-items:center;gap:10px;background:var(--card);border:1px solid var(--bd);border-radius:8px;padding:8px 12px;min-height:46px}
+.krow .kl{flex:1}
+select.inp{flex:none;width:auto;height:32px;padding:0 8px}
+.rng{display:flex;flex-direction:column;gap:6px}
+.rng label{display:flex;justify-content:space-between;font-size:12px;color:var(--sub)}
+input[type=range]{accent-color:var(--cz);width:100%;margin:0}
+.sw{position:relative;width:46px;height:26px;border-radius:999px;border:0;padding:0;flex:none;background:var(--bd2);transition:background .15s}
+.sw::after{content:'';position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;background:#fff;transition:left .15s}
+.sw.on{background:var(--cz)}.sw.on::after{left:23px}
+.swrow{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.swrow .t{display:flex;flex-direction:column;gap:2px}.swrow .t b{font-size:13px;font-weight:500}.swrow .t span{font-size:11px;color:var(--mut)}
+.chk{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--sub);cursor:pointer}
+.chk input{width:16px;height:16px;accent-color:var(--cz);margin:0}
+.grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.grid4 label{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--mut)}
+.grid4 .inp{width:100%;height:32px;text-align:center;padding:0 6px}
+.box.acc{flex-direction:row;align-items:center;gap:12px}
+.acc .mid{flex:1;display:flex;flex-direction:column;gap:2px}
+.acc .mid b{font-size:13px;font-weight:500}.acc .mid span{font-size:12px}
+.box.warnb{border-color:#5C2E2A}
+footer{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 18px;border-top:1px solid var(--bd);background:var(--hd);font-size:11px;color:var(--mut);flex:none}
+footer a{color:var(--ok);cursor:pointer;text-decoration:underline}
+footer .new{color:var(--amber);font-weight:700}
 </style></head><body>
-<h1>치지직 + 유튜브 채팅 오버레이 3</h1>
-<fieldset><legend><span class="tag tcz">치지직</span>채팅</legend>
- <div class="row"><input type="text" id="cz" placeholder="방송 주소 또는 채널 ID (비워 두면 끔)"><button onclick="setSrc('cz')">적용</button></div>
- <div id="czmsg" class="hint"></div>
- <div class="hint">로그인할 때 '로그인 상태 유지'를 켜 두면 다음에 켤 때도 유지돼요.</div>
- <div class="row"><button onclick="api().login('cz')">네이버 로그인</button><button onclick="showSrc('cz')" id="sbcz">원본 보기</button></div>
- <div class="st">상태: <b id="stcz">-</b></div>
-</fieldset>
-<fieldset><legend><span class="tag tyt">YT</span>유튜브 라이브 채팅</legend>
- <div class="row"><input type="text" id="yt" placeholder="라이브 주소, 영상 ID 또는 @채널핸들 (비워 두면 끔)"><button onclick="setSrc('yt')">적용</button></div>
- <div id="ytmsg" class="hint"></div>
- <div class="row"><button onclick="api().login('yt')">유튜브(구글) 로그인</button><button onclick="showSrc('yt')" id="sbyt">원본 보기</button></div>
- <div class="row"><label style="width:auto"><input type="checkbox" id="edge_ua_login"> 구글 로그인이 막히면 체크 후 다시 로그인 (Edge 식별자 사용)</label></div>
- <div class="st">상태: <b id="styt">-</b></div>
- <div class="hint">@채널핸들을 넣으면 지금 방송 중인 영상을 자동으로 찾아요(1분마다 확인).</div>
-</fieldset>
-<fieldset><legend>빠른 전환</legend>
- <div class="sub"><b>지금 방송 중</b><button class="sb" id="lvbtn" onclick="refreshLive()">새로고침</button><span class="hint" id="lvtime"></span></div>
- <div class="lvh"><span class="tag tcz">치지직</span>팔로우한 채널</div><div id="lv_cz" class="lst"></div>
- <div class="lvh"><span class="tag tyt">YT</span>구독한 채널</div><div id="lv_yt" class="lst"></div>
- <div id="lvmsg" class="hint">누르면 바로 그 채팅으로 연결돼요 (다른 쪽 채팅은 그대로). 2분마다 새로 불러와요.</div>
- <hr>
- <div class="sub"><b>프리셋 (즐겨찾기)</b></div>
- <div class="row"><input type="text" id="pname" maxlength="40" placeholder="이름 (비우면 채널 이름으로)"><button onclick="savePreset()">지금 설정을 프리셋으로 저장</button></div>
- <div id="plist" class="lst"></div>
- <div class="row"><label style="width:auto"><input type="checkbox" id="preset_hotkeys"> 단축키로 프리셋 1~9 전환:</label>
-  <select id="preset_hk_mod"></select><span>+ 1~9</span></div>
- <div id="pmsg" class="hint"></div>
- <hr>
- <div class="sub"><b>최근 본 방송</b></div>
- <div id="rlist" class="lst"></div>
-</fieldset>
-<fieldset><legend>단축키</legend>
- <div class="row"><label>보이기 / 숨기기</label><span class="key" id="k_toggle_hotkey"></span><button onclick="cap('toggle_hotkey')">변경</button></div>
- <div class="row"><label>치지직 채팅 입력</label><span class="key" id="k_chat_cz_hotkey"></span><button onclick="cap('chat_cz_hotkey')">변경</button></div>
- <div class="row"><label>유튜브 채팅 입력</label><span class="key" id="k_chat_yt_hotkey"></span><button onclick="cap('chat_yt_hotkey')">변경</button></div>
- <div class="row"><button onclick="resetKeys()">기본값으로</button><span id="kmsg" class="hint"></span></div>
- <div class="hint">입력 단축키 → 입력창이 나타나고 바로 입력. Enter로 보내거나 Esc를 누르면 게임으로 돌아가요.</div>
-</fieldset>
-<fieldset><legend>보기</legend>
- <div class="row"><label>글자 불투명도</label><input type="range" min="20" max="100" id="opacity"><span class="val" id="v_opacity"></span></div>
- <div class="row"><label>보여줄 채팅 줄 수</label><input type="range" min="1" max="50" id="max_lines"><span class="val" id="v_max_lines"></span></div>
- <div class="row"><label>글자 크기</label><input type="range" min="60" max="200" step="5" id="font_scale"><span class="val" id="v_font_scale"></span></div>
- <div class="row"><label style="width:auto"><input type="checkbox" id="show_badge"> 줄 앞에 [치지직]/[YT] 표시</label></div>
- <div class="row"><label style="width:auto"><input type="checkbox" id="auto_hide"> 채팅 없으면 자동 숨김</label>
-  <input type="number" id="auto_hide_sec" min="5" max="600" style="width:62px">초 동안 새 채팅이 없으면</div>
- <div class="hint">새 채팅이 오면 다시 나타나요. 입력창·위치 조정 중엔 숨기지 않고, 단축키로 직접 숨긴 건 그대로 유지돼요.</div>
-</fieldset>
-<fieldset><legend>위치 / 크기</legend>
- <div class="row"><button id="editbtn" onclick="toggleEdit()">위치·크기 조정 시작</button><button onclick="api().toggle()">보이기/숨기기</button><button onclick="api().reload()">채팅 새로고침</button></div>
- <div class="hint">조정 중에는 초록 막대를 끌어 옮기고 오른쪽 아래 모서리로 크기를 바꾼 뒤 [조정 끝]을 누르세요.</div>
- <div class="row"><label>숫자로 지정 (px)</label>X<input type="number" id="rx" style="width:62px">Y<input type="number" id="ry" style="width:62px"></div>
- <div class="row"><label></label>너비<input type="number" id="rw" style="width:62px">높이<input type="number" id="rh" style="width:62px">
-  <button onclick="applyRect()">적용</button><button onclick="loadRect()">현재 값</button></div>
-</fieldset>
-<div class="hint">게임은 '창 전체화면(테두리 없는 창)' 모드여야 위에 보여요. 이 창은 최소화해 두세요. 닫으면 프로그램이 꺼져요.</div>
+<header>
+ <div class="brand">
+  <div class="logo"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0B0D10" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg></div>
+  <h1>채팅 오버레이</h1><span class="pill" id="ver">v-</span>
+ </div>
+ <button class="btn pri" id="tgl" onclick="api().toggle(); setTimeout(poll,150)">오버레이 보이기 · Alt+Q</button>
+</header>
+<div class="cards">
+ <div class="card"><div class="ch"><span class="bdg cz">치지직</span><span class="cn" id="ncz">-</span></div><div class="cs"><span id="scz" class="c-mut">-</span><span id="lcz" class="c-mut"></span></div></div>
+ <div class="card"><div class="ch"><span class="bdg yt">유튜브</span><span class="cn" id="nyt">-</span></div><div class="cs"><span id="syt" class="c-mut">-</span><span id="lyt" class="c-mut"></span></div></div>
+</div>
+<nav role="tablist">
+ <button role="tab" data-t="connect" class="on">방송 연결</button>
+ <button role="tab" data-t="quick">빠른 전환</button>
+ <button role="tab" data-t="keys">단축키</button>
+ <button role="tab" data-t="view">보기</button>
+ <button role="tab" data-t="acct">계정</button>
+</nav>
+<main>
+<!-- 방송 연결 -->
+<section class="pane on" id="p-connect">
+ <div class="fld">
+  <label class="lbl" for="cz">치지직 방송 주소 또는 채널 ID</label>
+  <div class="row"><input class="inp" id="cz" type="text" placeholder="https://chzzk.naver.com/live/…" spellcheck="false"><button class="btn" onclick="setSrc('cz')">적용</button><button class="btn off" id="offcz" onclick="disc('cz')">연결 해제</button></div>
+  <div class="msg" id="czmsg"></div>
+ </div>
+ <div class="fld">
+  <label class="lbl" for="yt">유튜브 라이브 주소, 영상 ID 또는 @채널핸들</label>
+  <div class="row"><input class="inp" id="yt" type="text" placeholder="@채널핸들 또는 https://youtube.com/watch?v=…" spellcheck="false"><button class="btn" onclick="setSrc('yt')">적용</button><button class="btn off" id="offyt" onclick="disc('yt')">연결 해제</button></div>
+  <div class="msg" id="ytmsg"></div>
+  <p class="note">@핸들을 넣으면 지금 방송 중인 영상을 1분마다 자동으로 찾아요. [연결 해제]를 누르면 그 플랫폼 채팅만 오버레이에서 빠지고, 주소는 남아 있어서 [적용]으로 다시 켤 수 있어요.</p>
+ </div>
+ <div class="row"><button class="btn sm" id="sbcz" onclick="showSrc('cz')">치지직 원본 보기</button><button class="btn sm" id="sbyt" onclick="showSrc('yt')">유튜브 원본 보기</button><button class="btn sm" onclick="api().reload()">채팅 새로고침</button></div>
+ <div class="box dash"><span style="font-size:12px;color:var(--sub)">자주 보는 방송은 [빠른 전환] 탭에서 프리셋으로 저장하세요.</span><button class="btn sm ghost" onclick="tab('quick')">빠른 전환 열기</button></div>
+</section>
+<!-- 빠른 전환 -->
+<section class="pane" id="p-quick">
+ <div class="sec"><h2>지금 방송 중</h2><button class="btn plain sm" id="lvbtn" onclick="refreshLive()">↻ 새로고침 · <span id="lvtime">2분마다 자동</span></button></div>
+ <div class="list" id="lv"></div>
+ <div class="msg hint" id="lvmsg">누르면 바로 그 채팅으로 연결돼요 (다른 쪽 채팅은 그대로).</div>
+ <div class="sec" style="margin-top:4px"><h2>프리셋</h2></div>
+ <div class="row"><input class="inp" id="pname" maxlength="40" placeholder="이름 (비우면 채널 이름으로)" style="height:32px"><button class="btn sm" onclick="savePreset()">＋ 지금 설정 저장</button></div>
+ <div class="list" id="plist"></div>
+ <div class="msg" id="pmsg"></div>
+ <div class="sec" style="margin-top:4px"><h2>최근 본 방송</h2></div>
+ <div class="list" id="rlist"></div>
+</section>
+<!-- 단축키 -->
+<section class="pane" id="p-keys">
+ <div class="list">
+  <div class="krow"><span class="kl">오버레이 보이기 / 숨기기</span><kbd id="k_toggle_hotkey"></kbd><button class="btn sm" onclick="cap('toggle_hotkey')">변경</button></div>
+  <div class="krow"><span class="kl">치지직 채팅 입력</span><kbd id="k_chat_cz_hotkey"></kbd><button class="btn sm" onclick="cap('chat_cz_hotkey')">변경</button></div>
+  <div class="krow"><span class="kl">유튜브 채팅 입력</span><kbd id="k_chat_yt_hotkey"></kbd><button class="btn sm" onclick="cap('chat_yt_hotkey')">변경</button></div>
+  <div class="krow"><span class="kl">프리셋 1~9 전환</span><select class="inp" id="preset_hk_mod"></select><span style="font-size:12px;color:var(--sub)">+ 1~9</span><button class="sw" id="preset_hotkeys" aria-label="프리셋 단축키 켜기/끄기"></button></div>
+ </div>
+ <div class="row"><button class="btn sm" onclick="resetKeys()">기본값으로</button><span class="msg" id="kmsg"></span></div>
+ <p class="note">입력 단축키를 누르면 오버레이에 입력창이 나타나요. Enter로 보내고, Esc를 누르면 게임으로 돌아가요. 다른 프로그램과 겹치는 키는 빨간색으로 표시돼요.</p>
+</section>
+<!-- 보기 -->
+<section class="pane" id="p-view">
+ <div class="rng"><label for="opacity"><span>글자 불투명도</span><span id="v_opacity"></span></label><input type="range" min="20" max="100" id="opacity"></div>
+ <div class="rng"><label for="font_scale"><span>글자 크기</span><span id="v_font_scale"></span></label><input type="range" min="60" max="200" step="5" id="font_scale"></div>
+ <div class="rng"><label for="max_lines"><span>보여줄 채팅 줄 수</span><span id="v_max_lines"></span></label><input type="range" min="1" max="50" id="max_lines"></div>
+ <label class="chk"><input type="checkbox" id="show_badge"> 줄 앞에 [치지직] / [유튜브] 표시</label>
+ <div class="box">
+  <div class="swrow"><span class="t"><b>채팅 없으면 자동 숨김</b><span>새 채팅이 오면 다시 나타나요. 입력·위치 조정 중엔 숨기지 않아요.</span></span><button class="sw" id="auto_hide" aria-label="자동 숨김 켜기/끄기"></button></div>
+  <div class="row" id="ahrow" style="font-size:12px;color:var(--sub)"><label for="auto_hide_sec">숨기기까지</label><input class="inp num" type="number" id="auto_hide_sec" min="5" max="600"><span>초 (5~600)</span></div>
+ </div>
+ <div class="box">
+  <div class="sec"><h2>위치 · 크기</h2><button class="btn sm" id="editbtn" onclick="toggleEdit()">위치·크기 조정 시작</button></div>
+  <p class="note" id="edithint">조정 중엔 초록 막대를 끌어 옮기고 오른쪽 아래 모서리로 크기를 바꾼 뒤 [조정 끝]을 누르세요.</p>
+  <div class="grid4"><label>X<input class="inp" type="number" id="rx"></label><label>Y<input class="inp" type="number" id="ry"></label><label>너비<input class="inp" type="number" id="rw"></label><label>높이<input class="inp" type="number" id="rh"></label></div>
+  <div class="row"><button class="btn sm" onclick="applyRect()">숫자로 적용</button><button class="btn sm" onclick="loadRect()">현재 값</button></div>
+ </div>
+ <p class="note">게임은 '창 전체화면(테두리 없는 창)' 모드여야 오버레이가 위에 보여요.</p>
+</section>
+<!-- 계정 -->
+<section class="pane" id="p-acct">
+ <div class="box acc" id="acz"><span class="bdg cz">치지직</span><span class="mid"><b>네이버 계정</b><span id="acz_t" class="c-mut">확인 중…</span></span><span id="acz_b"></span></div>
+ <div class="box acc" id="ayt"><span class="bdg yt">유튜브</span><span class="mid"><b>구글 계정</b><span id="ayt_t" class="c-mut">확인 중…</span></span><span id="ayt_b"></span></div>
+ <div class="msg" id="amsg"></div>
+ <p class="note">로그인은 껐다 켜도 유지돼요 (네이버 '로그인 상태 유지'를 안 켜도 돼요). 로그인이 풀리면 오버레이 위에도 알림이 떠요.</p>
+ <label class="chk"><input type="checkbox" id="edge_ua_login"> 구글 로그인이 막히면 켜고 다시 로그인 (Edge 식별자 사용)</label>
+</section>
+</main>
+<footer><span>창을 닫아도 트레이에서 계속 실행돼요</span><span id="upd">새 버전 확인 중…</span></footer>
 <script>
 function api(){ return window.pywebview.api; }
 const HK=['toggle_hotkey','chat_cz_hotkey','chat_yt_hotkey'];
-let state=null, capKey=null, editing=false;
+const PN={cz:'치지직',yt:'유튜브'};
+let state=null, capKey=null, editing=false, stat=null;
+function $(id){ return document.getElementById(id); }
+function el(t,c,x){ const e=document.createElement(t); if(c) e.className=c; if(x!=null) e.textContent=x; return e; }
+function setMsg(id,t,ok){ const m=$(id); m.className='msg '+(ok===null?'hint':ok?'ok':'err'); m.textContent=t||''; }
+// ---- 탭
+function tab(t){ document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
+ document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('on',p.id==='p-'+t));
+ if(t==='quick'){ try{ api().live_touch(); }catch(e){} } if(t==='view') loadRect(); }
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>tab(b.dataset.t));
+// ---- 단축키 이름
 const CODE={Enter:'Enter',Space:'Space',Tab:'Tab',Backspace:'Backspace',Insert:'Insert',Delete:'Delete',Home:'Home',End:'End',PageUp:'PageUp',PageDown:'PageDown',
  ArrowLeft:'Left',ArrowRight:'Right',ArrowUp:'Up',ArrowDown:'Down',Pause:'Pause',ScrollLock:'ScrollLock',Backquote:'`',Minus:'-',Equal:'=',BracketLeft:'[',BracketRight:']',
  Backslash:'\\',Semicolon:';',Quote:"'",Comma:',',Period:'.',Slash:'/',NumpadMultiply:'NumMul',NumpadAdd:'NumPlus',NumpadSubtract:'NumMinus',NumpadDecimal:'NumDot',NumpadDivide:'NumDiv',NumpadEnter:'Enter'};
 function keyName(e){ const c=e.code; if(/^Key[A-Z]$/.test(c)) return c.slice(3); if(/^Digit\d$/.test(c)) return c.slice(5);
  if(/^Numpad\d$/.test(c)) return 'Num'+c.slice(6); if(/^F\d{1,2}$/.test(c)) return c; return CODE[c]||null; }
+// ---- 전체 그리기
 function render(){ const c=state.cfg;
- document.getElementById('cz').value=c.chzzk_input||''; document.getElementById('yt').value=c.youtube_input||'';
- for(const k of HK){ const el=document.getElementById('k_'+k); el.textContent=c[k]; el.classList.remove('cap'); }
- for(const k of ['opacity','max_lines','font_scale']){ document.getElementById(k).value=c[k]; showVal(k); }
- for(const k of ['show_badge','edge_ua_login','auto_hide']) document.getElementById(k).checked=!!c[k];
- document.getElementById('auto_hide_sec').value=c.auto_hide_sec;
- const errs=Object.keys(state.errors||{}); document.getElementById('kmsg').innerHTML = errs.length ? '<span class="err">다른 프로그램(또는 v2)이 쓰고 있어요: '+errs.map(i=>c[HK[i-1]]).join(', ')+'</span>' : '';
- const sel=document.getElementById('preset_hk_mod'); if(!sel.options.length) for(const m of state.mods){ const o=document.createElement('option'); o.value=m; o.textContent=m; sel.appendChild(o); }
- sel.value=c.preset_hk_mod; document.getElementById('preset_hotkeys').checked=!!c.preset_hotkeys;
- const pe=state.perr||[]; if(pe.length) setP('이 프리셋 단축키는 다른 프로그램이 쓰고 있어요: '+pe.map(d=>c.preset_hk_mod+'+'+d).join(', '), false);
- renderPresets(); renderRecent(); if(live) renderLive(live);
+ $('ver').textContent='v'+state.ver;
+ const a=document.activeElement;
+ if(a!==$('cz')) $('cz').value=c.chzzk_input||''; if(a!==$('yt')) $('yt').value=c.youtube_input||'';
+ const errs=Object.keys(state.errors||{}).map(Number);
+ HK.forEach((k,i)=>{ const e=$('k_'+k); e.textContent=c[k]; e.classList.remove('cap'); e.classList.toggle('bad',errs.includes(i+1)); });
+ $('kmsg').className='msg err'; $('kmsg').textContent = errs.length ? '다른 프로그램(또는 v2)이 쓰고 있어요: '+errs.map(i=>c[HK[i-1]]).join(', ') : '';
+ for(const k of ['opacity','max_lines','font_scale']){ $(k).value=c[k]; showVal(k); }
+ for(const k of ['show_badge','edge_ua_login']) $(k).checked=!!c[k];
+ $('auto_hide').classList.toggle('on',!!c.auto_hide); $('ahrow').style.opacity=c.auto_hide?1:.45; $('auto_hide_sec').value=c.auto_hide_sec;
+ const sel=$('preset_hk_mod'); if(!sel.options.length) for(const m of state.mods){ const o=el('option',null,m); o.value=m; sel.appendChild(o); }
+ sel.value=c.preset_hk_mod; $('preset_hotkeys').classList.toggle('on',!!c.preset_hotkeys);
+ const pe=state.perr||[]; if(pe.length) setMsg('kmsg','이 프리셋 단축키는 다른 프로그램이 쓰고 있어요: '+pe.map(d=>c.preset_hk_mod+'+'+d).join(', '),false);
+ renderPresets(); renderRecent(); if(live) renderLive(live); if(stat) renderSt(stat);
 }
+// ---- 상태 (머리 카드 / 연결 해제 버튼 / 계정 / 아래 줄)
+function connText(s){
+ if(!s.enabled) return ['○ 연결 해제됨','c-mut'];
+ if(!s.url) return s.input ? [s.msg ? '○ 방송 대기 중' : '○ 꺼짐','c-mut'] : ['○ 주소 없음','c-mut'];
+ if(s.conn==='lost') return ['▲ 연결 끊김','c-warn'];
+ if(s.conn==='ok') return ['● 채팅 연결됨','c-ok'];
+ return ['… 연결 중','c-amb']; }
+function loginText(s){ const v = s.acct!==null&&s.acct!==undefined ? s.acct : s.logged;
+ if(v===true) return ['● 로그인됨','c-ok']; if(v===false) return ['▲ 로그인 필요','c-warn']; return ['… 로그인 확인 중','c-mut']; }
+function renderSt(S){ stat=S;
+ for(const p of ['cz','yt']){ const s=S.src[p]; const [t,c]=connText(s); const e=$('s'+p); e.textContent=t; e.className=c;
+  e.title = s.conn==='lost' ? (s.reason||'')+' — 자동으로 다시 연결 중' : (s.msg||'');
+  const [lt,lc]=loginText(s); $('l'+p).textContent=lt; $('l'+p).className=lc;
+  $('n'+p).textContent = s.name || s.input || '주소를 넣어 주세요';
+  $('off'+p).disabled = !s.enabled || !s.input;
+  // 계정 탭
+  const v = s.acct!==null&&s.acct!==undefined ? s.acct : s.logged;
+  const at=$('a'+p+'_t'), ab=$('a'+p+'_b'), box=$('a'+p);
+  const want = v===true ? 'out' : 'in';
+  if(ab.dataset.k!==want){ ab.dataset.k=want; ab.innerHTML='';
+   const b = want==='out' ? el('button','btn sm','로그아웃') : el('button','btn sm '+(p==='cz'?'pri':'ytp'),'로그인');
+   b.onclick = want==='out' ? ()=>logout(p,b) : ()=>api().login(p); ab.appendChild(b); }
+  if(v===true){ at.textContent = p==='cz' ? '● 로그인됨 · 껐다 켜도 유지돼요' : '● 로그인됨'; at.className='c-ok'; box.classList.remove('warnb'); }
+  else if(v===false){ at.textContent='▲ 로그인하면 채팅을 보낼 수 있어요'; at.className='c-warn'; box.classList.add('warnb'); }
+  else { at.textContent='… 확인 중'; at.className='c-mut'; box.classList.remove('warnb'); }
+ }
+ $('tgl').textContent = (S.vis ? '오버레이 숨기기' : '오버레이 보이기')+' · '+S.hk;
+ const u=S.upd||{}, ue=$('upd');
+ if(u.state==='new'){ ue.innerHTML=''; ue.appendChild(el('span','new','새 버전 v'+u.ver+' 나왔어요 ')); const a=el('a',null,'다운로드 페이지 열기'); a.onclick=()=>api().open_release(); ue.appendChild(a); }
+ else { ue.innerHTML=''; ue.textContent = u.state==='latest' ? '새 버전 확인: 최신 버전이에요' : u.state==='error' ? '새 버전 확인 실패 ' : '새 버전 확인 중…';
+  if(u.state==='error'){ const a=el('a',null,'다시 확인'); a.onclick=()=>{ api().check_update(); ue.textContent='새 버전 확인 중…'; }; ue.appendChild(a); } }
+}
+async function poll(){ try{ renderSt(await api().get_status()); }catch(e){} }
+// ---- 방송 연결
+async function setSrc(p){ setMsg(p+'msg','확인 중…',null);
+ const r=await api().set_source(p, $(p).value);
+ setMsg(p+'msg', r.ok ? r.msg : r.msg, r.ok); state=await api().get_state(); render(); poll(); }
+async function disc(p){ const r=await api().disconnect(p); setMsg(p+'msg',r.msg,r.ok?null:false); state=await api().get_state(); render(); poll(); }
+async function showSrc(p){ const on=await api().show_source(p); $('sb'+p).textContent = PN[p]+(on ? ' 원본 다시 숨기기' : ' 원본 보기'); }
 // ---- 빠른 전환
-function el(t,c,x){ const e=document.createElement(t); if(c) e.className=c; if(x!=null) e.textContent=x; return e; }
-function sbtn(label,fn){ const b=el('button','sb',label); b.onclick=e=>{ e.stopPropagation(); fn(b); }; return b; }
-function setP(t,ok){ const m=document.getElementById('pmsg'); m.className=ok?'ok':'err'; m.textContent=t||''; }
-function setL(t,ok){ const m=document.getElementById('lvmsg'); m.className=ok?'ok':'err'; m.textContent=t||''; }
-function desc(x){ return [x.cz?'치지직 '+(x.czn||''):'', x.yt?'YT '+(x.ytn||x.yt):''].filter(Boolean).join(' / '); }
-function renderPresets(){ const c=state.cfg, box=document.getElementById('plist'); box.innerHTML='';
- if(!(c.presets||[]).length){ box.appendChild(el('div','empty','저장된 프리셋이 없어요. 위에서 주소를 적용한 뒤 저장하세요.')); return; }
+function sbtn(label,fn,cls){ const b=el('button','btn sm '+(cls||''),label); b.onclick=e=>{ e.stopPropagation(); fn(b); }; return b; }
+function bdg(p){ return el('span','bdg '+p,PN[p]); }
+function desc(x){ return [x.cz?'치지직 '+(x.czn||''):'', x.yt?'유튜브 '+(x.ytn||x.yt):''].filter(Boolean).join(' / '); }
+function renderPresets(){ const c=state.cfg, box=$('plist'); box.innerHTML='';
+ if(!(c.presets||[]).length){ box.appendChild(el('div','empty','저장된 프리셋이 없어요. 방송을 연결한 뒤 [＋ 지금 설정 저장]을 누르세요.')); return; }
  c.presets.forEach((pr,i)=>{ const r=el('div','it'); r.title=desc(pr);
-  r.appendChild(el('span','no', i<9?String(i+1):'·')); const nm=el('span','nm',pr.name); r.appendChild(nm); r.appendChild(el('span','ti',desc(pr)));
-  r.appendChild(sbtn('적용',()=>pop('apply',i)));
-  r.appendChild(sbtn('이름',()=>{ const inp=el('input'); inp.type='text'; inp.maxLength=40; inp.value=pr.name; inp.onclick=e=>e.stopPropagation();
+  r.appendChild(el('kbd','sm', i<9&&c.preset_hotkeys ? c.preset_hk_mod+'+'+(i+1) : (i<9?String(i+1):'·')));
+  const mid=el('span','mid'); const nm=el('span','nm',pr.name); mid.appendChild(nm); mid.appendChild(el('span','ti',desc(pr))); r.appendChild(mid);
+  const acts=el('span','acts');
+  acts.appendChild(sbtn('적용',()=>pop('apply',i),'ghost'));
+  acts.appendChild(sbtn('이름',()=>{ const inp=el('input','inp'); inp.type='text'; inp.maxLength=40; inp.value=pr.name;
     let done=false; const fin=save=>{ if(done) return; done=true; if(save) pop('rename',i,inp.value); else load(); };
     inp.onkeydown=e=>{ e.stopPropagation(); if(e.key==='Enter') fin(true); else if(e.key==='Escape') fin(false); }; inp.onblur=()=>fin(true);
     nm.replaceWith(inp); inp.focus(); inp.select(); }));
-  r.appendChild(sbtn('▲',()=>pop('up',i))); r.appendChild(sbtn('▼',()=>pop('down',i)));
-  r.appendChild(sbtn('삭제',b=>{ if(b.dataset.arm){ pop('delete',i); return; } b.dataset.arm='1'; b.textContent='정말?'; setTimeout(()=>{ b.dataset.arm=''; b.textContent='삭제'; },3000); }));
-  r.onclick=()=>pop('apply',i); box.appendChild(r); }); }
-function renderRecent(){ const c=state.cfg, box=document.getElementById('rlist'); box.innerHTML='';
+  acts.appendChild(sbtn('▲',()=>pop('up',i))); acts.appendChild(sbtn('▼',()=>pop('down',i)));
+  acts.appendChild(sbtn('삭제',b=>{ if(b.dataset.arm){ pop('delete',i); return; } b.dataset.arm='1'; b.textContent='정말?'; setTimeout(()=>{ b.dataset.arm=''; b.textContent='삭제'; },3000); },'off'));
+  r.appendChild(acts); box.appendChild(r); }); }
+function renderRecent(){ const c=state.cfg, box=$('rlist'); box.innerHTML='';
  if(!(c.recent||[]).length){ box.appendChild(el('div','empty','아직 없어요')); return; }
- c.recent.forEach((x,i)=>{ const r=el('div','it'); r.title=desc(x); r.appendChild(el('span','ti',desc(x)));
-  r.appendChild(sbtn('연결',()=>rop('apply',i))); r.appendChild(sbtn('★ 프리셋으로',()=>rop('save',i)));
-  r.onclick=()=>rop('apply',i); box.appendChild(r); }); }
-async function savePreset(){ const n=document.getElementById('pname'); setP('저장 중…',true); const r=await api().save_preset(n.value); setP(r.msg,r.ok); if(r.ok) n.value=''; state=await api().get_state(); render(); }
-async function pop(op,i,arg){ if(op==='apply') setP('연결 중…',true); const r=await api().preset_op(op,i,arg===undefined?null:arg); if(r&&r.msg) setP(r.msg,r.ok); state=await api().get_state(); render(); }
-async function rop(op,i){ setP(op==='save'?'저장 중…':'연결 중…',true); const r=await api().recent_op(op,i); if(r&&r.msg) setP(r.msg,r.ok); state=await api().get_state(); render(); }
+ c.recent.forEach((x,i)=>{ const r=el('div','it'); r.title=desc(x); const mid=el('span','mid'); mid.appendChild(el('span','nm',desc(x))); r.appendChild(mid);
+  const acts=el('span','acts'); acts.appendChild(sbtn('연결',()=>rop('apply',i),'ghost')); acts.appendChild(sbtn('★ 프리셋으로',()=>rop('save',i)));
+  r.appendChild(acts); box.appendChild(r); }); }
+async function savePreset(){ const n=$('pname'); setMsg('pmsg','저장 중…',null); const r=await api().save_preset(n.value); setMsg('pmsg',r.msg,r.ok); if(r.ok) n.value=''; state=await api().get_state(); render(); }
+async function pop(op,i,arg){ if(op==='apply') setMsg('pmsg','연결 중…',null); const r=await api().preset_op(op,i,arg===undefined?null:arg); if(r&&r.msg) setMsg('pmsg',r.msg,r.ok); state=await api().get_state(); render(); poll(); }
+async function rop(op,i){ setMsg('pmsg',op==='save'?'저장 중…':'연결 중…',null); const r=await api().recent_op(op,i); if(r&&r.msg) setMsg('pmsg',r.msg,r.ok); state=await api().get_state(); render(); poll(); }
 let live=null, liveT=-1, liveBusy=null;
 function fmtV(v){ if(v==null||v==='') return ''; return typeof v==='number' ? v.toLocaleString()+'명' : String(v); }
-function renderLive(L){ live=L;
- for(const p of ['cz','yt']){ const box=document.getElementById('lv_'+p); box.innerHTML=''; const d=L[p]||{}, items=d.items||[];
-  if(d.login===false){ box.appendChild(el('div','empty', p==='cz' ? '네이버 로그인이 필요해요 → 위 [네이버 로그인]' : '유튜브 로그인이 필요해요 → 위 [유튜브(구글) 로그인]')); continue; }
-  if(!d.t){ box.appendChild(el('div','empty','불러오는 중…')); continue; }
-  if(d.err && !items.length){ box.appendChild(el('div','empty','불러오지 못했어요: '+d.err)); continue; }
-  if(!items.length){ box.appendChild(el('div','empty','지금 방송 중인 채널이 없어요')); continue; }
-  items.forEach((it,i)=>{ const r=el('div','it'); const cur=L.cur||{};
+function renderLive(L){ live=L; const box=$('lv'); box.innerHTML=''; const cur=L.cur||{};
+ for(const p of ['cz','yt']){ const d=L[p]||{}, items=d.items||[];
+  if(d.login===false){ const e=el('div','empty'); e.appendChild(bdg(p)); e.appendChild(document.createTextNode(' 로그인하면 '+(p==='cz'?'팔로우한':'구독한')+' 채널 방송이 보여요 → [계정] 탭')); box.appendChild(e); continue; }
+  if(!d.t){ const e=el('div','empty'); e.appendChild(bdg(p)); e.appendChild(document.createTextNode(' 불러오는 중…')); box.appendChild(e); continue; }
+  if(d.err && !items.length){ const e=el('div','empty'); e.appendChild(bdg(p)); e.appendChild(document.createTextNode(' 불러오지 못했어요: '+d.err)); box.appendChild(e); continue; }
+  if(!items.length){ const e=el('div','empty'); e.appendChild(bdg(p)); e.appendChild(document.createTextNode(' 지금 방송 중인 '+(p==='cz'?'팔로우':'구독')+' 채널이 없어요')); box.appendChild(e); continue; }
+  items.forEach((it,i)=>{ const r=el('button','it');
    if(p==='cz' ? cur.cz===it.cid : (it.vid ? cur.yt===it.vid : (cur.ytc && cur.ytc===it.handle))) r.classList.add('cur');
-   r.appendChild(el('span','nm',it.name||it.handle||it.cid)); r.appendChild(el('span','ti',it.title||(it.vid?'':'(방송 중 · 채널로 연결)')));
+   r.appendChild(bdg(p)); const mid=el('span','mid'); mid.appendChild(el('span','nm',it.name||it.handle||it.cid));
+   mid.appendChild(el('span','ti',it.title||(it.vid?'':'(방송 중 · 채널로 연결)'))); r.appendChild(mid);
    r.appendChild(el('span','vw',fmtV(it.viewers))); r.title=(it.name||'')+(it.title?' — '+it.title:'')+(it.cat?' ['+it.cat+']':'');
    r.onclick=()=>liveGo(p,i); box.appendChild(r); }); }
- document.getElementById('lvtime').textContent = L.busy ? '불러오는 중…' : (L.t ? '마지막: '+new Date(L.t*1000).toLocaleTimeString() : '');
+ $('lvtime').textContent = L.busy ? '불러오는 중…' : (L.t ? '마지막 '+new Date(L.t*1000).toLocaleTimeString()+' · 2분마다 자동' : '2분마다 자동');
 }
-async function liveGo(p,i){ const it=live[p].items[i]; setL((it.name||'')+' 연결 중…',true); const r=await api().live_connect(p,it); setL(r.msg,r.ok); state=await api().get_state(); render(); renderLive(await api().get_live()); }
-async function refreshLive(){ await api().refresh_live(); document.getElementById('lvtime').textContent='불러오는 중…'; }
+async function liveGo(p,i){ const it=live[p].items[i]; setMsg('lvmsg',(it.name||'')+' 연결 중…',null); const r=await api().live_connect(p,it); setMsg('lvmsg',r.msg,r.ok); state=await api().get_state(); render(); renderLive(await api().get_live()); poll(); }
+async function refreshLive(){ await api().refresh_live(); $('lvtime').textContent='불러오는 중…'; }
 async function pollLive(){ try{ const L=await api().get_live(); if(L.t!==liveT||L.busy!==liveBusy){ liveT=L.t; liveBusy=L.busy; renderLive(L); } }catch(e){} }
-function showVal(k){ const v=document.getElementById(k).value; document.getElementById('v_'+k).textContent = k==='max_lines' ? v+'줄' : v+'%'; }
-async function load(){ state=await api().get_state(); render(); fillRect(state.rect); renderSt(state.st); }
-async function setSrc(p){ const m=document.getElementById(p+'msg'); m.className='hint'; m.textContent='확인 중…';
- const r=await api().set_source(p, document.getElementById(p).value);
- m.className=r.ok?'ok':'err'; m.textContent=r.ok ? (r.msg + (r.url ? ' — '+r.url : '')) : r.msg; }
-async function showSrc(p){ const on=await api().show_source(p); document.getElementById('sb'+p).textContent = on ? '원본 다시 숨기기' : '원본 보기'; }
-function cap(k){ if(capKey) return; capKey=k; api().capture(true); const el=document.getElementById('k_'+k); el.textContent='키를 누르세요… (Esc 취소)'; el.classList.add('cap'); }
+// ---- 단축키
+function cap(k){ if(capKey) return; capKey=k; api().capture(true); const e=$('k_'+k); e.textContent='키를 누르세요… (Esc 취소)'; e.classList.add('cap'); }
 document.addEventListener('keydown', async e=>{ if(!capKey) return; e.preventDefault();
  if(e.key==='Escape'){ capKey=null; await api().capture(false); return load(); }
  const n=keyName(e); if(!n) return; const mods=[]; if(e.ctrlKey)mods.push('Ctrl'); if(e.shiftKey)mods.push('Shift'); if(e.altKey)mods.push('Alt'); if(e.metaKey)mods.push('Win');
  const k=capKey; capKey=null; await api().capture(false);
  const r=await api().set_hotkey(k,[...mods,n].join('+'));
- const m = r.ok ? '<span class="ok">변경됨</span>' : '<span class="err">'+r.msg+'</span>'; await load(); document.getElementById('kmsg').innerHTML=m; });
-function fillRect(r){ if(!r) return; ['rx','ry','rw','rh'].forEach((id,i)=>document.getElementById(id).value=r[i]); }
-async function loadRect(){ fillRect(await api().get_rect()); }
-async function applyRect(){ const v=['rx','ry','rw','rh'].map(id=>parseInt(document.getElementById(id).value,10)); if(v.some(isNaN)) return; fillRect(await api().set_rect(...v)); }
-['rx','ry','rw','rh'].forEach(id=>document.getElementById(id).addEventListener('keydown',e=>{ if(e.key==='Enter') applyRect(); }));
+ await load(); setMsg('kmsg', r.ok ? '변경됨' : r.msg, r.ok); });
 async function resetKeys(){ state=await api().reset_hotkeys(); render(); }
-for(const k of ['opacity','max_lines','font_scale']) document.getElementById(k).addEventListener('input', e=>{ showVal(k); api().set_value(k, e.target.value); });
-for(const k of ['show_badge','edge_ua_login','auto_hide']) document.getElementById(k).addEventListener('change', e=>api().set_value(k, e.target.checked));
-document.getElementById('auto_hide_sec').addEventListener('change', async e=>{ const v=await api().set_value('auto_hide_sec', e.target.value); if(v!=null) e.target.value=v; });
-async function toggleEdit(){ editing=!editing; await api().set_edit(editing); document.getElementById('editbtn').textContent = editing ? '조정 끝' : '위치·크기 조정 시작'; loadRect(); }
-function stText(s){ if(!s.url) return [s.msg||'꺼짐','#666'];
- if(s.ok===null||s.ok===undefined) return ['연결 중…','#666'];
- if(!s.ok) return ['채팅을 못 읽고 있어요 (원본 보기로 확인)','#c00'];
- return s.logged ? ['읽는 중 · 로그인됨 (채팅 가능)','#080'] : ['읽는 중 · 로그인 안 됨 (보내려면 로그인)','#b60']; }
-function renderSt(st){ for(const p of ['cz','yt']){ const [t,c]=stText(st[p]); const el=document.getElementById('st'+p); el.textContent=t+(st[p].url&&st[p].msg?' — '+st[p].msg:''); el.style.color=c; } }
-async function poll(){ try{ renderSt(await api().get_status()); }catch(e){} }
-document.getElementById('preset_hotkeys').addEventListener('change', async e=>{ await api().set_value('preset_hotkeys', e.target.checked); setP('',true); state=await api().get_state(); render(); });
-document.getElementById('preset_hk_mod').addEventListener('change', async e=>{ await api().set_value('preset_hk_mod', e.target.value); setP('',true); state=await api().get_state(); render(); });
+$('preset_hotkeys').onclick=async ()=>{ await api().set_value('preset_hotkeys', !state.cfg.preset_hotkeys); state=await api().get_state(); render(); };
+$('preset_hk_mod').addEventListener('change', async e=>{ await api().set_value('preset_hk_mod', e.target.value); state=await api().get_state(); render(); });
+// ---- 보기
+function showVal(k){ const v=$(k).value; $('v_'+k).textContent = k==='max_lines' ? v+'줄' : v+'%'; }
+for(const k of ['opacity','max_lines','font_scale']) $(k).addEventListener('input', e=>{ showVal(k); api().set_value(k, e.target.value); state.cfg[k]=+e.target.value; });
+for(const k of ['show_badge','edge_ua_login']) $(k).addEventListener('change', e=>{ api().set_value(k, e.target.checked); state.cfg[k]=e.target.checked; });
+$('auto_hide').onclick=async ()=>{ const v=!state.cfg.auto_hide; await api().set_value('auto_hide', v); state.cfg.auto_hide=v; render(); };
+$('auto_hide_sec').addEventListener('change', async e=>{ const v=await api().set_value('auto_hide_sec', e.target.value); if(v!=null){ e.target.value=v; state.cfg.auto_hide_sec=v; } });
+function fillRect(r){ if(!r) return; ['rx','ry','rw','rh'].forEach((id,i)=>$(id).value=r[i]); }
+async function loadRect(){ try{ fillRect(await api().get_rect()); }catch(e){} }
+async function applyRect(){ const v=['rx','ry','rw','rh'].map(id=>parseInt($(id).value,10)); if(v.some(isNaN)) return; fillRect(await api().set_rect(...v)); }
+['rx','ry','rw','rh'].forEach(id=>$(id).addEventListener('keydown',e=>{ if(e.key==='Enter') applyRect(); }));
+async function toggleEdit(){ editing=!editing; await api().set_edit(editing); const b=$('editbtn'); b.textContent = editing ? '조정 끝' : '위치·크기 조정 시작'; b.classList.toggle('pri',editing); loadRect(); }
+// ---- 계정
+async function logout(p,b){ if(!b.dataset.arm){ b.dataset.arm='1'; b.textContent='정말 로그아웃?'; setTimeout(()=>{ b.dataset.arm=''; b.textContent='로그아웃'; },3000); return; }
+ b.disabled=true; setMsg('amsg','로그아웃 중…',null); const r=await api().logout(p); setMsg('amsg',r.msg,r.ok); poll(); }
+async function load(){ state=await api().get_state(); render(); fillRect(state.rect); renderSt(state.st); }
 window.addEventListener('focus', ()=>{ try{ api().live_touch(); }catch(e){} });
-window.addEventListener('pywebviewready', () => { load(); setInterval(poll, 2000); setInterval(pollLive, 2000); });
+window.addEventListener('pywebviewready', () => { load(); setInterval(poll, 1500); setInterval(pollLive, 2000); });
 </script></body></html>"""
 
 
@@ -2182,9 +3028,18 @@ BROWSER_ARGS = ("--disable-background-timer-throttling --disable-renderer-backgr
 
 
 def main():
-    kernel32.CreateMutexW(None, False, "Local\\" + APP_ID)
-    if ctypes.get_last_error() == 183:
-        ctypes.windll.user32.MessageBoxW(None, "이미 실행 중이에요.", APP_NAME, 0x40)
+    _sig(kernel32.CloseHandle, wintypes.BOOL, wintypes.HANDLE)
+    name = "Local\\" + APP_ID + ("-test" if os.environ.get("CCO3_DATA") else "")
+    for _ in range(40):     # 스스로 다시 시작할 땐 이전 것이 꺼질 때까지 기다림
+        h = kernel32.CreateMutexW(None, False, name)
+        if ctypes.get_last_error() != 183:
+            break
+        if not os.environ.get("CCO3_RESTARTED"):
+            ctypes.windll.user32.MessageBoxW(None, "이미 실행 중이에요. (트레이 아이콘을 확인하세요)", APP_NAME, 0x40)
+            return
+        kernel32.CloseHandle(h)
+        time.sleep(0.5)
+    else:
         return
     os.environ.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", BROWSER_ARGS)
     storage = os.path.join(data_dir(), "webview")
