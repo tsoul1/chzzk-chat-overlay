@@ -32,7 +32,7 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
-APP_VERSION = "3.3.0"
+APP_VERSION = "3.4.0"
 REPO = "tsoul1/chzzk-chat-overlay"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
@@ -44,6 +44,10 @@ DEFAULTS = {
     "toggle_hotkey": "Alt+Q",
     "chat_cz_hotkey": "Ctrl+Enter",
     "chat_yt_hotkey": "Ctrl+Shift+Enter",
+    "view_hotkey": "Ctrl+Alt+M",   # 보기 모드 바꾸기 (혼합 → 위아래 → 좌우 → 치지직만 → 유튜브만)
+    "bug_hotkey": "Ctrl+Alt+B",    # '방금 이상했어' 기록 저장
+    "view_mode": "mix",
+    "fair_share": True,      # 혼합 보기에서 한쪽 채팅이 몰려도 다른 쪽 줄을 최소 30%는 남김
     "opacity": 100,
     "max_lines": 15,
     "font_scale": 100,
@@ -63,8 +67,10 @@ DEFAULTS = {
     "rect": None,
     "visible": True,
 }
-HK_KEYS = {1: "toggle_hotkey", 2: "chat_cz_hotkey", 3: "chat_yt_hotkey"}
-ID_TOGGLE, ID_CZ, ID_YT = 1, 2, 3
+HK_KEYS = {1: "toggle_hotkey", 2: "chat_cz_hotkey", 3: "chat_yt_hotkey", 4: "view_hotkey", 5: "bug_hotkey"}
+ID_TOGGLE, ID_CZ, ID_YT, ID_VIEW, ID_BUG = 1, 2, 3, 4, 5
+VIEW_MODES = ("mix", "tb", "lr", "cz", "yt")
+VIEW_NAME = {"mix": "혼합", "tb": "위아래 분할", "lr": "좌우 분할", "cz": "치지직만", "yt": "유튜브만"}
 PLAT_NAME = {"cz": "치지직", "yt": "유튜브"}
 PRESET_HID = 10          # 단축키 ID 11..19 = 프리셋 1..9
 PRESET_MODS = ("Ctrl+Alt", "Ctrl+Shift", "Alt+Shift", "Ctrl+Alt+Shift")
@@ -255,6 +261,9 @@ def load_config():
     for k in ("cz_enabled", "yt_enabled", "cz_was_logged", "yt_was_logged", "tray_tip_shown"):
         cfg[k] = bool(cfg.get(k, DEFAULTS[k]))
     cfg["preset_hotkeys"] = bool(cfg.get("preset_hotkeys", True))
+    cfg["fair_share"] = bool(cfg.get("fair_share", True))
+    if cfg.get("view_mode") not in VIEW_MODES:
+        cfg["view_mode"] = "mix"
     if cfg.get("preset_hk_mod") not in PRESET_MODS:
         cfg["preset_hk_mod"] = DEFAULTS["preset_hk_mod"]
     for k, n in (("presets", MAX_PRESETS), ("recent", MAX_RECENT)):
@@ -543,6 +552,8 @@ class Tray(threading.Thread):
                 ev = lp & 0xFFFF
                 if ev in (0x0202, 0x0203):        # 왼쪽 클릭/더블클릭: 설정 열기
                     self.command(TRAY_OPEN)
+                elif ev == 0x0405 and getattr(self.app, "last_bug", None):   # 알림 풍선 클릭: 버그 기록 폴더
+                    threading.Thread(target=self.app.open_bug, daemon=True).start()
                 elif ev == 0x0205:                # 오른쪽 클릭: 메뉴
                     self._menu()
                 return 0
@@ -685,7 +696,7 @@ def combo_key(cz, yt):
 SOURCE_JS = r"""
 (function(P, N){
   if (window.__src) { window.__src.N = N; return 'again'; }
-  const S = window.__src = {P: P, N: N, seen: new WeakSet(), ids: new Set(), started: false, q: [], logged: null, ok: null, recent: new Map()};
+  const S = window.__src = {P: P, N: N, seen: new WeakSet(), ids: new Set(), started: false, q: [], logged: null, ok: null};
   const api = () => (window.pywebview && window.pywebview.api) || null;
   function parts(el) {
     const out = [];
@@ -705,7 +716,23 @@ SOURCE_JS = r"""
   const txt = ps => ps.map(x => typeof x === 'string' ? x : '').join('').trim();
   if (P === 'cz') {
     S.items = () => [...document.querySelectorAll('[class*="_chatting_message_"]')].reverse();   // column-reverse: DOM 맨 앞이 최신
-    S.key = el => null;
+    // 치지직 메시지 원본(React props의 chatMessage): user(아이디 해시) + time(서버 시각, ms) = 바뀌지 않는 고유 번호
+    S.cm = el => {
+      try {
+        const k = Object.keys(el).find(k => k.startsWith('__reactFiber'));
+        let f = k && el[k];
+        for (let i = 0; i < 6 && f; i++, f = f.return) { const p = f.memoizedProps; if (p && p.chatMessage) return p.chatMessage; }
+      } catch (e) {}
+      return null;
+    };
+    S.meta = el => {
+      const m = S.cm(el);
+      if (!m) return {id: '', t: 0};
+      const t = +m.time || 0;
+      const id = (m.user && t) ? m.user + '_' + t : String(m.key || '').replace(/_[0-9a-f-]{36}$/i, '');
+      return {id: id.slice(0, 120), t: t};
+    };
+    S.key = el => S.meta(el).id || null;
     S.extract = el => {
       const nk = el.querySelector('[class*="_nickname_"] [class*="_text_"]') || el.querySelector('[class*="_nickname_"]');
       const ce = el.querySelector('[class*="_nickname_"][style*="color"]');
@@ -713,7 +740,8 @@ SOURCE_JS = r"""
       if (!nk || !te) return null;
       const p = parts(te);
       if (!p.length) return null;
-      return {n: nk.textContent.trim(), c: ce ? ce.style.color : '', p: p};
+      const mt = S.meta(el);
+      return {n: nk.textContent.trim(), c: ce ? ce.style.color : '', p: p, id: mt.id, t: mt.t};
     };
     // 로그인하면 입력창이 PRE(contenteditable)로 바뀜. 로그인 전엔 textarea(_not_login_)
     S.input = () => document.querySelector('pre[class*="_input_"], [class*="_input_"][contenteditable]:not([contenteditable="false"])')
@@ -722,7 +750,8 @@ SOURCE_JS = r"""
     S.sendBtn = () => document.querySelector('button[class*="_send_button_"]');
   } else {
     S.items = () => [...document.querySelectorAll('yt-live-chat-item-list-renderer #items > *')];
-    S.key = el => el.id || null;
+    S.data = el => { try { return el.data || (el.__data && el.__data.data) || null; } catch (e) { return null; } };
+    S.key = el => el.id || ((S.data(el) || {}).id) || null;
     S.extract = el => {
       const tag = el.tagName;
       if (!/TEXT-MESSAGE|PAID-MESSAGE|PAID-STICKER|MEMBERSHIP-ITEM/.test(tag)) return {skip: true};
@@ -734,7 +763,10 @@ SOURCE_JS = r"""
       if (/MEMBERSHIP/.test(tag) && !p.length) { const h = el.querySelector('#header-subtext'); if (h) p.push(h.textContent.trim()); }
       if (!ne || (!p.length && !a)) return null;
       const t = el.getAttribute('author-type') || '';
-      return {n: ne.textContent.trim(), c: t === 'owner' ? '#ffd600' : t === 'moderator' ? '#5e84f1' : t === 'member' ? '#2ba640' : '', p: p, a: a};
+      const d = S.data(el) || {};
+      const us = +d.timestampUsec || 0;
+      return {n: ne.textContent.trim(), c: t === 'owner' ? '#ffd600' : t === 'moderator' ? '#5e84f1' : t === 'member' ? '#2ba640' : '', p: p, a: a,
+              id: String(d.id || el.id || '').slice(0, 120), t: us ? Math.floor(us / 1000) : 0};
     };
     S.input = () => document.querySelector('yt-live-chat-text-input-field-renderer #input[contenteditable]')
                  || document.querySelector('yt-live-chat-message-input-renderer #input[contenteditable]');
@@ -764,13 +796,8 @@ SOURCE_JS = r"""
       if (!m) continue;                 // 아직 내용이 안 채워짐 -> 다음에 다시
       if (k) S.ids.add(k); else S.seen.add(el);
       if (m.skip) continue;
-      if (P === 'yt') {
-        const sig = m.n + '\u0001' + JSON.stringify(m.p) + '\u0001' + (m.a || ''), now = Date.now();
-        if (S.recent.has(sig) && now - S.recent.get(sig) < 10000) continue;
-        S.recent.set(sig, now);
-        if (S.recent.size > 300) for (const [kk, t] of S.recent) { if (now - t > 10000) S.recent.delete(kk); }
-      }
-      fresh.push(m);
+      m.ta = Date.now();                // 이 페이지에서 읽은 시각 (버그 기록용)
+      fresh.push(m);                    // 중복 거르기는 프로그램 쪽에서 고유 번호로 함
     }
     if (S.ids.size > 3000) S.ids = new Set([...S.ids].slice(-1500));
     let init = false;
@@ -956,7 +983,10 @@ return out;
 # ---------------------------------------------------------------- 오버레이 화면 (자체 페이지)
 OVERLAY_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
 html,body{margin:0;height:100%;background:transparent;overflow:hidden;font-family:'Malgun Gothic','맑은 고딕',sans-serif}
-#list{transition:opacity .5s ease;position:absolute;left:0;right:0;top:0;bottom:0;display:flex;flex-direction:column;justify-content:flex-end;overflow:hidden;padding:4px 6px;box-sizing:border-box}
+#wrap{transition:opacity .5s ease;position:absolute;left:0;right:0;top:0;bottom:0;display:flex;flex-direction:row;overflow:hidden}
+.pane{flex:1 1 0;min-width:0;min-height:0;display:none;flex-direction:column;justify-content:flex-end;overflow:hidden;padding:4px 6px;box-sizing:border-box}
+html.v-mix #list,html.v-tb #pcz,html.v-tb #pyt,html.v-lr #pcz,html.v-lr #pyt,html.v-cz #pcz,html.v-yt #pyt{display:flex}
+html.v-tb #wrap{flex-direction:column;gap:8px}html.v-lr #wrap{gap:12px}
 .ln{color:#fff;font-weight:bold;font-size:calc(14px * var(--fs));line-height:1.35;margin:1px 0;word-break:break-word;opacity:var(--op);
  text-shadow:-1px -1px 0 #000,1px -1px 0 #000,-1px 1px 0 #000,1px 1px 0 #000,0 0 4px #000}
 .b{display:inline-block;font-size:.68em;line-height:1.5;padding:0 .4em;margin-right:.35em;border-radius:.35em;vertical-align:.12em;text-shadow:none;letter-spacing:.02em}
@@ -970,31 +1000,33 @@ html.nobadge .b.cz,html.nobadge .b.yt{display:none}
 #tgt{font:bold 12px 'Malgun Gothic',sans-serif;color:#00e0a8;margin-bottom:3px}#inbox.yt #tgt{color:#ff6b6b}
 #inp{width:100%;box-sizing:border-box;background:#111;color:#fff;border:1px solid #444;border-radius:5px;padding:6px 7px;font:14px 'Malgun Gothic',sans-serif;outline:none}
 #hint{font:11px 'Malgun Gothic',sans-serif;color:#aaa;margin-top:2px}
-html.idle:not(.chat):not(.edit) #list{opacity:0}
+html.idle:not(.chat):not(.edit) #wrap{opacity:0}
 #toast{position:absolute;left:6px;bottom:6px;max-width:calc(100% - 12px);box-sizing:border-box;padding:4px 10px;border-radius:6px;background:rgba(0,0,0,.8);
  border-left:4px solid #00c896;color:#fff;font:bold calc(14px * var(--fs)) 'Malgun Gothic',sans-serif;opacity:0;transition:opacity .3s;pointer-events:none;z-index:5;
  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #toast.on{opacity:1}#toast.warn{border-left-color:#ffb020}
 html.chat #toast{bottom:88px}
 html.chat #inbox{display:block}
-html.chat #list{bottom:84px}
+html.chat #wrap{bottom:84px}
 html.edit body{background:rgba(0,0,0,.45);outline:2px dashed #3fd;outline-offset:-2px}
 #bar,#grip{display:none}
 html.edit #bar{display:flex;position:fixed;z-index:9;left:0;right:0;top:0;height:28px;align-items:center;justify-content:center;background:rgba(0,170,140,.92);color:#fff;font:12px 'Malgun Gothic',sans-serif;cursor:move}
 html.edit #grip{display:block;position:fixed;z-index:9;right:0;bottom:0;width:22px;height:22px;background:linear-gradient(135deg,transparent 50%,#3fd 50%);cursor:nwse-resize}
 </style></head><body>
-<div id="list"></div>
+<div id="wrap"><div id="list" class="pane"></div><div id="pcz" class="pane"></div><div id="pyt" class="pane"></div></div>
 <div id="inbox"><div id="tgt"></div><input id="inp" maxlength="200" autocomplete="off" spellcheck="false"><div id="hint">Enter: 보내기 · Esc: 취소</div></div>
 <div id="toast"></div>
 <div id="bar" class="pywebview-drag-region">끌어서 이동 · 오른쪽 아래 모서리로 크기 조절</div>
 <div id="grip"></div>
 <script>
 const H=document.documentElement, list=document.getElementById('list'), inp=document.getElementById('inp'), inbox=document.getElementById('inbox');
-const ov=window.ov={mode:'view', target:'cz', max:15};
+const pane={cz:document.getElementById('pcz'), yt:document.getElementById('pyt')};
+const ov=window.ov={mode:'view', target:'cz', max:15, fair:true, view:'mix', lastAt:{cz:0,yt:0}};
+H.classList.add('v-mix');
 const api=()=>window.pywebview&&window.pywebview.api;
 function hue(s){let h=0;for(const ch of s)h=(h*31+ch.charCodeAt(0))>>>0;return 'hsl('+(h%360)+',75%,72%)';}
 function line(m){
-  const d=document.createElement('div'); d.className='ln'+(m.s==='sys'?' sys':'');
+  const d=document.createElement('div'); d.className='ln'+(m.s==='sys'?' sys':''); d.dataset.s=m.s; if(m.k) d.dataset.k=m.k;
   const b=document.createElement('span'); b.className='b '+m.s; b.textContent=m.s==='cz'?'치지직':m.s==='yt'?'유튜브':'알림'; d.appendChild(b);
   if(m.n){const n=document.createElement('span'); n.className='nk'; n.textContent=m.n; n.style.color=m.c||hue(m.n); d.appendChild(n);}
   if(m.a){const a=document.createElement('span'); a.className='amt'; a.textContent=m.a; d.appendChild(a);}
@@ -1004,17 +1036,37 @@ function line(m){
   }
   return d;
 }
-ov.add=function(arr,fresh){ for(const m of arr) list.appendChild(line(m)); ov.trim(); if(fresh&&arr.length) ov.ahArm(); };
+// 혼합 목록(#list)과 플랫폼별 목록(#pcz/#pyt)에 같이 넣어 두고, 보기 모드는 CSS로만 바꿈 (바꿔도 순서/내용 그대로)
+ov.add=function(arr,fresh){ const now=Date.now();
+  for(const m of arr){ if(m.s==='cz'||m.s==='yt'){ ov.lastAt[m.s]=now; pane[m.s].appendChild(line(m)); } list.appendChild(line(m)); }
+  ov.trim(); if(fresh&&arr.length) ov.ahArm(); };
+// 유튜브가 내 채팅을 임시 줄 → 확정 줄로 바꿀 때: 새 줄을 더하지 않고 그 자리에서 바꿈
+ov.rep=function(oldk,m){ let n=0; for(const e of [...document.querySelectorAll('.ln[data-k]')]) if(e.dataset.k===oldk){ e.replaceWith(line(m)); n++; } return n; };
 // 자동 숨김: 새 채팅이 ah.sec초 동안 없으면 글자를 서서히 숨김 (입력/조정 중엔 안 숨김)
 ov.ah={on:false,sec:15,t:null};
 ov.ahArm=function(){ clearTimeout(ov.ah.t); ov.ah.t=null; H.classList.remove('idle');
   if(ov.ah.on && ov.mode==='view') ov.ah.t=setTimeout(()=>{ ov.ah.t=null; if(ov.ah.on && ov.mode==='view') H.classList.add('idle'); }, ov.ah.sec*1000); };
 ov.toast=function(t,ms,warn){ const e=document.getElementById('toast'); e.textContent=t; e.classList.add('on'); e.classList.toggle('warn',!!warn);
   clearTimeout(ov._tt); ov._tt=setTimeout(()=>e.classList.remove('on'),ms||2800); };
-ov.trim=function(){ while(list.children.length>ov.max) list.removeChild(list.firstChild); };
-ov.sys=function(text,ms){ const d=line({s:'sys',p:[text]}); list.appendChild(d); ov.trim(); if(ms) setTimeout(()=>d.remove(),ms); };
+// 줄 수 넘치면 오래된 줄부터 지움. 혼합 보기 + 공평 분배: 최근(2분) 채팅이 있는 플랫폼은 최소 30% 줄을 남김
+function trimEl(el,max,fair){
+  while(el.children.length>max){
+    let v=el.firstElementChild;
+    if(fair){ const now=Date.now(), cnt={}, minN=Math.ceil(max*0.3);
+      for(const c of el.children) cnt[c.dataset.s]=(cnt[c.dataset.s]||0)+1;
+      const keep=s=>(s==='cz'||s==='yt') && now-ov.lastAt[s]<120000 && cnt[s]<=minN;
+      for(const c of el.children){ if(!keep(c.dataset.s)){ v=c; break; } } }
+    v.remove();
+  } }
+ov.trim=function(){ trimEl(list,ov.max,ov.fair); trimEl(pane.cz,ov.max,false); trimEl(pane.yt,ov.max,false); };
+ov.sys=function(text,ms){ const ds=[list,pane.cz,pane.yt].map(el=>{ const d=line({s:'sys',p:[text]}); el.appendChild(d); return d; });
+  ov.trim(); if(ms) setTimeout(()=>ds.forEach(d=>d.remove()),ms); };
+ov.setView=function(v){ if(!/^(mix|tb|lr|cz|yt)$/.test(v)) v='mix'; ov.view=v; for(const x of ['mix','tb','lr','cz','yt']) H.classList.toggle('v-'+x,x===v); };
+ov.dump=function(){ const t=el=>[...el.children].map(c=>(c.dataset.k||'-')+' | '+c.innerText.replace(/\s+/g,' ')).join('\n');
+  return JSON.stringify({view:ov.view, cls:H.className, mix:t(list), cz:t(pane.cz), yt:t(pane.yt)}); };
 ov.cfg=function(c){ const on=!!c.auto_hide, sec=Math.max(5,Math.min(600,+c.auto_hide_sec||15));
   if(on!==ov.ah.on||sec!==ov.ah.sec){ ov.ah.on=on; ov.ah.sec=sec; ov.ahArm(); }
+  ov.fair=c.fair_share!==false; ov.setView(c.view_mode||'mix');
   ov.max=c.max_lines||15; H.style.setProperty('--op',c.opacity/100); H.style.setProperty('--fs',c.font_scale/100); H.classList.toggle('nobadge',!c.show_badge); ov.trim(); };
 ov.setMode=function(m,t){
   ov.mode=m; if(t) ov.target=t;
@@ -1022,7 +1074,7 @@ ov.setMode=function(m,t){
   if(m==='chat'){ inbox.classList.toggle('yt',ov.target==='yt'); document.getElementById('tgt').textContent=(ov.target==='yt'?'유튜브':'치지직')+' 채팅에 보내기';
     inp.value=''; setTimeout(()=>inp.focus(),20); setTimeout(()=>inp.focus(),200); }
   else { inp.blur(); }
-  if(m==='edit' && !list.children.length){ ov.sys('(위치 조정용 예시 줄)'); }
+  if(m==='edit' && !list.children.length && !pane.cz.children.length && !pane.yt.children.length){ ov.sys('(위치 조정용 예시 줄)'); }
   ov.ahArm();   // 입력/조정 중엔 타이머 멈춤, 보기 모드로 돌아오면 다시 시작
 };
 document.getElementById('grip').addEventListener('mousedown',e=>{ if(e.button!==0)return; e.preventDefault(); api().native_resize(); });
@@ -1173,7 +1225,15 @@ class SettingsApi:
         self._app.register_hotkeys()
         return self.get_state()
 
+    def bug_report(self):
+        return self._app.capture_bug("button")
+
+    def open_bug(self, path=None):
+        return self._app.open_bug(path)
+
     def set_value(self, key, value):
+        if key == "view_mode":
+            return self._app.set_view(str(value))
         if key in ("opacity", "max_lines", "font_scale"):
             self._app.cfg[key] = int(value)
         elif key == "auto_hide_sec":
@@ -1181,7 +1241,7 @@ class SettingsApi:
                 self._app.cfg[key] = max(5, min(600, int(float(value))))
             except (TypeError, ValueError):
                 return self._app.cfg[key]
-        elif key in ("show_badge", "edge_ua_login", "auto_hide"):
+        elif key in ("show_badge", "edge_ua_login", "auto_hide", "fair_share"):
             self._app.cfg[key] = bool(value)
         elif key in ("preset_hotkeys", "preset_hk_mod"):
             if key == "preset_hotkeys":
@@ -1263,6 +1323,18 @@ class App:
         self.live_busy = False
         self.live_force = threading.Event()
         self.live_lock = threading.Lock()
+        # v3.4 채팅 흐름: 고유 번호로 중복 거르기 → 0.4초 모아서 시각순 정렬 → 오버레이
+        self.seen = {"cz": collections.OrderedDict(), "yt": collections.OrderedDict()}   # 이미 보여 준 메시지 번호
+        self.buf = []                 # [도착(monotonic), 정렬 시각(ms), 순번, item]
+        self.buf_lock = threading.Lock()
+        self.seq = 0
+        self.sent_recent = collections.deque(maxlen=30)   # (플랫폼, 글, 보낸 시각): 내 채팅 임시/확정 줄 합치기
+        self.own_lines = {}           # (플랫폼, 글) -> (줄 키, 시각, 임시 번호처럼 보이는지)
+        # '방금 이상했어' 기록용 (최근 몇 분만 메모리에)
+        self.raw_log = {"cz": collections.deque(maxlen=4000), "yt": collections.deque(maxlen=4000)}
+        self.render_log = collections.deque(maxlen=3000)
+        self.decision_log = collections.deque(maxlen=6000)
+        self.last_bug = None
 
         # 치지직 주소
         cz = normalize_chzzk(self.cfg.get("chzzk_input")) if self.cfg.get("cz_enabled") else ""
@@ -1345,6 +1417,7 @@ class App:
         threading.Thread(target=self._live_loop, daemon=True).start()
         threading.Thread(target=self._cookie_loop, daemon=True).start()
         threading.Thread(target=self._update_loop, daemon=True).start()
+        threading.Thread(target=self._emit_loop, daemon=True).start()
         self.tray.start()
         self.refresh_names_async()
         if not self.cfg.get("recent"):
@@ -1423,6 +1496,29 @@ class App:
                         _, p, code = cmd.split(" ", 2)
                         w = self.overlay if p == "ov" else self.src[p]
                         log(f"[debug] js -> {str(w.evaluate_js(code))[:1500]}")
+                    elif cmd.startswith("view "):
+                        log(f"[debug] view -> {self.set_view(cmd.split()[1], announce=True)}")
+                    elif cmd == "cycle":
+                        log(f"[debug] cycle -> {self.cycle_view()}")
+                    elif cmd == "bug":
+                        log(f"[debug] bug -> {self.capture_bug('debug')}")
+                    elif cmd == "bughk":
+                        self.capture_bug_hotkey()
+                    elif cmd.startswith("feed "):      # 가짜 채팅 넣기: feed cz|yt json-list [init]
+                        _, p, rest = cmd.split(" ", 2)
+                        init = rest.endswith(" init")
+                        self.on_msgs(p, json.loads(rest[:-5] if init else rest), init)
+                    elif cmd.startswith("sent "):      # 보낸 것으로 기록만: sent yt 글
+                        _, p, text = cmd.split(" ", 2)
+                        self.sent_recent.append((p, self._plain([text]), time.time()))
+                    elif cmd.startswith("shot "):      # 설정창 화면 캡처: shot 파일경로
+                        import base64
+                        r = self._cdp_call(self.settings, "Page.captureScreenshot", {"format": "png"}, timeout=10) or {}
+                        with open(cmd[5:].strip(), "wb") as f:
+                            f.write(base64.b64decode(r.get("data", "")))
+                        log("[debug] shot saved")
+                    elif cmd == "ovdump":
+                        log(f"[debug] ovdump -> {self._exec_js(self.overlay, 'ov.dump()', timeout=4)}")
                     elif cmd == "dump":
                         t = self.overlay.evaluate_js("document.getElementById('list').innerText")
                         log(f"[debug] overlay:\n{t}")
@@ -1482,7 +1578,8 @@ class App:
                 self._ui(lambda f: f.SetBounds(x, y, w, h))
 
     def push_cfg(self):
-        c = {k: self.cfg[k] for k in ("opacity", "max_lines", "font_scale", "show_badge", "auto_hide", "auto_hide_sec")}
+        c = {k: self.cfg[k] for k in ("opacity", "max_lines", "font_scale", "show_badge", "auto_hide", "auto_hide_sec",
+                                      "view_mode", "fair_share")}
         self._ov_js("ov.cfg(" + json.dumps(c) + ")")
 
     def _apply_style(self):
@@ -1699,24 +1796,246 @@ class App:
         else:
             win.load_html(BLANK_HTML)
 
+    # ---------------- 채팅 흐름 (중복 거르기 / 순서 / 내 채팅 합치기)
+    SEEN_MAX = 6000          # 플랫폼마다 기억하는 메시지 번호 수 (오래된 것부터 잊음)
+    ORDER_DELAY = 0.4        # 이만큼 모았다가 시각순으로 내보냄
+    OWN_WINDOW = 60          # 보낸 뒤 이 시간 안에 같은 글이 두 번 오면 '임시 → 확정'으로 봄
+
+    @staticmethod
+    def _plain(parts):
+        out = []
+        for x in parts or []:
+            if isinstance(x, str):
+                out.append(x)
+            elif isinstance(x, dict):
+                out.append(str(x.get("a") or ""))
+        return re.sub(r"\s+", " ", "".join(out)).strip()
+
+    def _decide(self, p, item, decision, extra=""):
+        self.decision_log.append({"at": round(time.time(), 3), "s": p, "id": item.get("id", ""), "k": item.get("k", ""),
+                                  "n": item.get("n", ""), "text": self._plain(item.get("p"))[:200],
+                                  "decision": decision, "why": extra})
+
+    def _seen_add(self, p, mid):
+        d = self.seen[p]
+        d[mid] = time.time()
+        d.move_to_end(mid)
+        while len(d) > self.SEEN_MAX:
+            d.popitem(last=False)
+
     def on_msgs(self, p, msgs, init=False):
         self.wd[p]["msg_t"] = time.monotonic()
-        # 페이지를 다시 불러올 때 다시 들어오는 '처음 N줄'은 이미 보여 준 것이면 뺌
-        seen = {(h["s"], h["n"], json.dumps(h["p"], ensure_ascii=False)) for h in self.history} if init else set()
-        out = []
+        now_w, now_m = time.time(), time.monotonic()
+        # 고유 번호가 없을 때만 쓰는 예비 규칙: 페이지를 다시 불러올 때 들어오는 '처음 N줄' 중 이미 보여 준 것
+        sig = {(h["s"], h["n"], json.dumps(h["p"], ensure_ascii=False)) for h in self.history} if init else set()
+        out, reps = [], []
         for m in msgs or []:
             if not isinstance(m, dict):
                 continue
             item = {"s": p, "n": str(m.get("n", ""))[:60], "c": str(m.get("c", ""))[:40],
-                    "a": str(m.get("a", ""))[:30], "p": m.get("p") or []}
-            if init and (p, item["n"], json.dumps(item["p"], ensure_ascii=False)) in seen:
+                    "a": str(m.get("a", ""))[:30], "p": m.get("p") or [],
+                    "id": str(m.get("id") or "")[:120]}
+            try:
+                item["t"] = int(m.get("t") or 0)
+            except (TypeError, ValueError):
+                item["t"] = 0
+            self.seq += 1
+            item["k"] = f"{p}:{item['id']}" if item["id"] else f"{p}:x{self.seq}"
+            self.raw_log[p].append({"at": round(now_w, 3), "init": bool(init), "id": item["id"], "t": item["t"],
+                                    "ta": m.get("ta"), "n": item["n"], "a": item["a"], "text": self._plain(item["p"])[:300]})
+            if item["id"]:
+                if item["id"] in self.seen[p]:
+                    self._decide(p, item, "drop", "이미 보여 준 번호" + (" (다시 불러옴)" if init else ""))
+                    continue
+                self._seen_add(p, item["id"])
+            elif init and (p, item["n"], json.dumps(item["p"], ensure_ascii=False)) in sig:
+                self._decide(p, item, "drop", "번호 없음 + 다시 불러온 같은 줄")
                 continue
+            # 내가 방금 보낸 글: 유튜브는 임시 줄을 먼저 그렸다가 확정 줄로 다시 그림 → 그 자리에서 바꿈
+            if p == "yt" and self.sent_recent:
+                text = self._plain(item["p"])
+                key = (p, text)
+                if any(sp == p and st == text and now_w - t < self.OWN_WINDOW for sp, st, t in self.sent_recent):
+                    old = self.own_lines.get(key)
+                    tmp_like = not item["id"].startswith("Ch")
+                    if old and old[0] != item["k"] and now_w - old[1] < self.OWN_WINDOW and (old[2] or now_w - old[1] < 8):
+                        reps.append((old[0], item))
+                        self.own_lines.pop(key, None)
+                        self.sent_recent = collections.deque(
+                            [x for x in self.sent_recent if not (x[0] == p and x[1] == text)], maxlen=30)
+                        self._decide(p, item, "replace", f"내 채팅 임시 줄 {old[0]} → 확정 줄 (그 자리에서 바꿈)")
+                        continue
+                    self.own_lines[key] = (item["k"], now_w, tmp_like)
+            self._decide(p, item, "show", "초기 줄" if init else "")
             out.append(item)
+        for oldk, item in reps:
+            self._emit_rep(oldk, item)
         if not out:
             return
-        self.history.extend(out)
-        # 처음 불러온 채팅(init)은 '새 채팅'으로 치지 않음 → 자동 숨김 타이머를 다시 켜지 않음
-        self._ov_js("ov.add(" + json.dumps(out, ensure_ascii=False) + (")" if init else ", true)"))
+        if init:
+            # 처음 불러온 채팅(init)은 바로 보여 줌 ('새 채팅'으로 치지 않음 → 자동 숨김 타이머 안 켬)
+            out.sort(key=lambda x: x["t"] or 0)
+            self._emit(out, init=True)
+            return
+        with self.buf_lock:
+            for item in out:
+                self.seq += 1
+                self.buf.append([now_m, item["t"] or int(now_w * 1000), self.seq, item])
+
+    def _emit(self, items, init=False):
+        self.history.extend(items)
+        now = round(time.time(), 3)
+        for it in items:
+            self.render_log.append({"at": now, "op": "add", "init": init, "view": self.cfg.get("view_mode"), "k": it["k"],
+                                    "s": it["s"], "n": it["n"], "t": it["t"], "text": self._plain(it["p"])[:300]})
+        self._ov_js("ov.add(" + json.dumps(items, ensure_ascii=False) + (")" if init else ", true)"))
+
+    def _emit_rep(self, oldk, item):
+        for i, h in enumerate(self.history):
+            if h.get("k") == oldk:
+                self.history[i] = item
+        self.render_log.append({"at": round(time.time(), 3), "op": "replace", "old": oldk, "view": self.cfg.get("view_mode"),
+                                "k": item["k"], "s": item["s"], "n": item["n"], "t": item["t"],
+                                "text": self._plain(item["p"])[:300]})
+        self._ov_js(f"ov.rep({json.dumps(oldk)}, {json.dumps(item, ensure_ascii=False)})")
+
+    def _emit_loop(self):
+        """0.4초 모은 채팅을 플랫폼 시각순으로 내보냄. 한꺼번에 몰려오면(유튜브 묶음) 0.6초쯤에 걸쳐 나눠서."""
+        while not self.quitting:
+            time.sleep(0.1)
+            try:
+                with self.buf_lock:
+                    if not self.buf:
+                        continue
+                    cut = time.monotonic() - self.ORDER_DELAY
+                    ready = [x for x in self.buf if x[0] <= cut]
+                    if not ready:
+                        continue
+                    ready.sort(key=lambda x: (x[1], x[2]))
+                    n = len(ready) if len(ready) <= 3 else max(2, -(-len(ready) // 6))
+                    take = ready[:n]
+                    ids = {id(x) for x in take}
+                    self.buf = [x for x in self.buf if id(x) not in ids]
+                self._emit([x[3] for x in take])
+            except Exception as e:  # noqa
+                log(f"채팅 내보내기 오류: {e!r}")
+
+    def drop_pending(self, p):
+        with self.buf_lock:
+            self.buf = [x for x in self.buf if x[3]["s"] != p]
+
+    # ---------------- 보기 모드
+    def set_view(self, v, announce=False):
+        if v not in VIEW_MODES:
+            return self.cfg["view_mode"]
+        self.cfg["view_mode"] = v
+        save_config(self.cfg)
+        self.push_cfg()
+        log(f"보기 모드: {v}")
+        if announce:
+            self.toast(f"보기: {VIEW_NAME[v]}")
+        return v
+
+    def cycle_view(self):
+        cur = self.cfg.get("view_mode", "mix")
+        i = VIEW_MODES.index(cur) if cur in VIEW_MODES else 0
+        return self.set_view(VIEW_MODES[(i + 1) % len(VIEW_MODES)], announce=True)
+
+    # ---------------- '방금 이상했어' (버그 기록)
+    BUG_SECONDS = 120
+    SECRET_RE = re.compile(
+        r"(?i)\b(NID_AUT|NID_SES|NID_JKL|SAPISID|APISID|HSID|SSID|SID|LOGIN_INFO|__Secure-[\w-]+|extraToken|"
+        r"accessToken|refreshToken|access_token|refresh_token|Authorization|SAPISIDHASH|cookie|password|passwd)"
+        r"(\\?[\"']?\s*[:=]\s*\\?[\"']?)([^\s;\"'&,}\]]+)")
+
+    def _scrub(self, text):
+        return self.SECRET_RE.sub(lambda m: m.group(1) + m.group(2) + "<삭제됨>", text)
+
+    def _bug_dir(self):
+        return os.path.join(data_dir(), "bugreports")
+
+    def capture_bug(self, source="button"):
+        """최근 2분 동안의 원본 채팅/화면에 나온 줄/중복 판단/로그/설정을 폴더+zip으로 저장. 쿠키·토큰은 넣지 않음."""
+        try:
+            ts = time.strftime("%Y%m%d-%H%M%S")
+            d = os.path.join(self._bug_dir(), ts)
+            os.makedirs(d, exist_ok=True)
+            cut = time.time() - self.BUG_SECONDS
+
+            def jl(name, rows):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    for r in rows:
+                        f.write(self._scrub(json.dumps(r, ensure_ascii=False)) + "\n")
+            jl("raw_chzzk.jsonl", [r for r in list(self.raw_log["cz"]) if r["at"] >= cut])
+            jl("raw_youtube.jsonl", [r for r in list(self.raw_log["yt"]) if r["at"] >= cut])
+            jl("rendered.jsonl", [r for r in list(self.render_log) if r["at"] >= cut])
+            jl("dedupe.jsonl", [r for r in list(self.decision_log) if r["at"] >= cut])
+            with self.buf_lock:
+                pend = [{"s": x[3]["s"], "k": x[3]["k"], "sort_t": x[1], "text": self._plain(x[3]["p"])[:200]} for x in self.buf]
+            jl("pending.jsonl", pend)
+            # 지금 오버레이에 보이는 줄 (화면 그대로)
+            try:
+                dom = self._exec_js(self.overlay, "window.ov && ov.dump ? ov.dump() : null", timeout=4)
+                dom = json.loads(dom) if isinstance(dom, str) else {}
+            except Exception as e:  # noqa
+                dom = {"err": repr(e)}
+            with open(os.path.join(d, "overlay_now.txt"), "w", encoding="utf-8") as f:
+                f.write(self._scrub(f"보기 모드: {dom.get('view')}  (class: {dom.get('cls')})\n\n"
+                                    f"== 혼합 ==\n{dom.get('mix', '')}\n\n== 치지직 칸 ==\n{dom.get('cz', '')}\n\n"
+                                    f"== 유튜브 칸 ==\n{dom.get('yt', '')}\n" + (f"\n오류: {dom['err']}\n" if dom.get("err") else "")))
+            # 최근 로그
+            lines = []
+            lp = os.path.join(data_dir(), "debug.log")
+            for fp in (lp + ".old", lp):
+                try:
+                    with open(fp, encoding="utf-8", errors="replace") as f:
+                        lines.extend(f.readlines())
+                except OSError:
+                    pass
+            with open(os.path.join(d, "debug_log_tail.txt"), "w", encoding="utf-8") as f:
+                f.write(self._scrub("".join(lines[-400:])))
+            # 버전/설정/상태 (쿠키·토큰 없음: 설정 파일엔 원래 없고, 혹시 몰라 이름으로도 거름)
+            cfg = {k: v for k, v in self.cfg.items() if not re.search(r"(?i)cookie|token|secret|pass|auth", k)}
+            info = {"app": APP_NAME, "version": APP_VERSION, "captured_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "trigger": source, "seconds": self.BUG_SECONDS, "python": sys.version.split()[0],
+                    "frozen": bool(getattr(sys, "frozen", False)), "config": cfg, "status": self.status_snapshot(),
+                    "hotkey_errors": {str(k): v for k, v in self.hk_errors.items()},
+                    "seen_ids": {p: len(self.seen[p]) for p in ("cz", "yt")},
+                    "counts": {"raw_cz": len(self.raw_log["cz"]), "raw_yt": len(self.raw_log["yt"]),
+                               "rendered": len(self.render_log), "decisions": len(self.decision_log)}}
+            with open(os.path.join(d, "info.json"), "w", encoding="utf-8") as f:
+                f.write(self._scrub(json.dumps(info, ensure_ascii=False, indent=2)))
+            with open(os.path.join(d, "README.txt"), "w", encoding="utf-8") as f:
+                f.write("채팅 오버레이 '방금 이상했어' 기록\n"
+                        f"- 최근 {self.BUG_SECONDS}초 동안 치지직/유튜브에서 읽은 원본 채팅(raw_*.jsonl), 오버레이에 나온 줄(rendered.jsonl),\n"
+                        "  중복 거르기 판단(dedupe.jsonl), 지금 화면(overlay_now.txt), 최근 로그, 버전/설정(info.json)\n"
+                        "- 로그인 쿠키·토큰은 들어 있지 않아요. 남의 닉네임/채팅 글은 들어 있으니 공유할 때 참고하세요.\n")
+            zp = shutil.make_archive(d, "zip", d)
+            self.last_bug = d
+            log(f"버그 기록 저장: {d} ({source})")
+            return {"ok": True, "path": d, "zip": zp}
+        except Exception as e:  # noqa
+            log(f"버그 기록 저장 오류: {e!r}")
+            return {"ok": False, "msg": f"저장 실패: {e}"}
+
+    def capture_bug_hotkey(self):
+        r = self.capture_bug("hotkey")
+        if r.get("ok"):
+            self.notice(f"🐞 기록 저장함: {r['path']}", warn=False, ms=7000, line=False)
+            self.tray.balloon("'방금 이상했어' 기록 저장됨", r["path"] + "\n이 알림을 누르면 폴더가 열려요.")
+        else:
+            self.notice("⚠ " + r.get("msg", "기록 저장 실패"), ms=6000, line=False)
+
+    def open_bug(self, path=None):
+        path = path or self.last_bug
+        base = os.path.normcase(os.path.abspath(self._bug_dir()))
+        if path and os.path.normcase(os.path.abspath(path)).startswith(base) and os.path.isdir(path):
+            os.startfile(path)
+            return True
+        if os.path.isdir(self._bug_dir()):
+            os.startfile(self._bug_dir())
+            return True
+        return False
 
     def on_src_status(self, p, st):
         if isinstance(st, dict):
@@ -1781,6 +2100,7 @@ class App:
             self._navigate(p, "")
             self.src_state[p]["msg"] = ""
             self.wd[p].update(retry_at=None, backoff=0)
+        self.drop_pending(p)
         log(f"{p}: 연결 해제")
         self._ov_js(f"ov.sys({json.dumps(PLAT_NAME[p] + ': 연결 해제')}, 4000)")
         return {"ok": True, "msg": "연결 해제됨 — 주소는 남아 있어요. [적용]을 누르면 다시 연결돼요."}
@@ -1903,6 +2223,8 @@ class App:
                 log(f"보내기 오류({p}): {e!r}")
                 r = "error"
         log(f"보내기 {p}: {r}")
+        if r == "ok":
+            self.sent_recent.append((p, self._plain([text]), time.time()))
         w = self.wd.get(p)
         if w is not None:
             if r in ("noscript", "noinput", "insertfail", "stuck", "error"):
@@ -2022,6 +2344,10 @@ class App:
                         self.exit_chat()
                     else:
                         self.enter_chat(p)
+                elif hid == ID_VIEW:
+                    threading.Thread(target=self.cycle_view, daemon=True).start()
+                elif hid == ID_BUG:
+                    threading.Thread(target=self.capture_bug_hotkey, daemon=True).start()
                 elif PRESET_HID < hid <= PRESET_HID + 9:
                     threading.Thread(target=self.preset_op, args=("apply", hid - PRESET_HID - 1),
                                      kwargs={"from_hotkey": True}, daemon=True).start()
@@ -2783,6 +3109,18 @@ input[type=range]{accent-color:var(--cz);width:100%;margin:0}
 .acc .mid{flex:1;display:flex;flex-direction:column;gap:2px}
 .acc .mid b{font-size:13px;font-weight:500}.acc .mid span{font-size:12px}
 .box.warnb{border-color:#5C2E2A}
+.seg{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
+.seg button{background:#23272F;border:1px solid var(--bd2);border-radius:8px;height:56px;font-size:12px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;padding:0 4px}
+.seg button:hover{background:#2B303A}
+.seg button.on{border-color:var(--cz);background:#16241f;color:var(--tx);font-weight:700}
+.seg i{display:flex;gap:2px;width:30px;height:18px}
+.seg i b{flex:1;border-radius:2px}
+.seg i.col{flex-direction:column}
+.seg i b.cz{background:var(--cz)}.seg i b.yt{background:var(--yt)}.seg i b.mx{background:linear-gradient(180deg,var(--cz) 0 33%,var(--yt) 33% 50%,var(--cz) 50% 66%,var(--yt) 66%)}
+#bugmsg{word-break:break-all}
+.msg a{color:var(--ok);cursor:pointer;text-decoration:underline;margin-left:6px}
+.box.bug{flex-direction:row;align-items:center;gap:12px}
+.bug .mid{flex:1;display:flex;flex-direction:column;gap:2px}.bug .mid b{font-size:13px;font-weight:500}.bug .mid span{font-size:11px;color:var(--mut)}
 footer{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 18px;border-top:1px solid var(--bd);background:var(--hd);font-size:11px;color:var(--mut);flex:none}
 footer a{color:var(--ok);cursor:pointer;text-decoration:underline}
 footer .new{color:var(--amber);font-weight:700}
@@ -2821,6 +3159,8 @@ footer .new{color:var(--amber);font-weight:700}
  </div>
  <div class="row"><button class="btn sm" id="sbcz" onclick="showSrc('cz')">치지직 원본 보기</button><button class="btn sm" id="sbyt" onclick="showSrc('yt')">유튜브 원본 보기</button><button class="btn sm" onclick="api().reload()">채팅 새로고침</button></div>
  <div class="box dash"><span style="font-size:12px;color:var(--sub)">자주 보는 방송은 [빠른 전환] 탭에서 프리셋으로 저장하세요.</span><button class="btn sm ghost" onclick="tab('quick')">빠른 전환 열기</button></div>
+ <div class="box bug"><span class="mid"><b>채팅이 이상하게 나왔나요?</b><span>중복·순서 뒤바뀜·빠진 줄이 보이면 바로 누르세요. 최근 2분 채팅 기록을 저장해요 (로그인 정보는 빼고). 게임 중엔 <span id="bughk">Ctrl+Alt+B</span></span></span><button class="btn sm" id="bugbtn" onclick="bugReport()">🐞 방금 이상했어</button></div>
+ <div class="msg" id="bugmsg"></div>
 </section>
 <!-- 빠른 전환 -->
 <section class="pane" id="p-quick">
@@ -2840,6 +3180,8 @@ footer .new{color:var(--amber);font-weight:700}
   <div class="krow"><span class="kl">오버레이 보이기 / 숨기기</span><kbd id="k_toggle_hotkey"></kbd><button class="btn sm" onclick="cap('toggle_hotkey')">변경</button></div>
   <div class="krow"><span class="kl">치지직 채팅 입력</span><kbd id="k_chat_cz_hotkey"></kbd><button class="btn sm" onclick="cap('chat_cz_hotkey')">변경</button></div>
   <div class="krow"><span class="kl">유튜브 채팅 입력</span><kbd id="k_chat_yt_hotkey"></kbd><button class="btn sm" onclick="cap('chat_yt_hotkey')">변경</button></div>
+  <div class="krow"><span class="kl">보기 모드 바꾸기 <span style="font-size:11px;color:var(--mut)">(혼합 → 위아래 → 좌우 → 치지직만 → 유튜브만)</span></span><kbd id="k_view_hotkey"></kbd><button class="btn sm" onclick="cap('view_hotkey')">변경</button></div>
+  <div class="krow"><span class="kl">방금 이상했어 (기록 저장)</span><kbd id="k_bug_hotkey"></kbd><button class="btn sm" onclick="cap('bug_hotkey')">변경</button></div>
   <div class="krow"><span class="kl">프리셋 1~9 전환</span><select class="inp" id="preset_hk_mod"></select><span style="font-size:12px;color:var(--sub)">+ 1~9</span><button class="sw" id="preset_hotkeys" aria-label="프리셋 단축키 켜기/끄기"></button></div>
  </div>
  <div class="row"><button class="btn sm" onclick="resetKeys()">기본값으로</button><span class="msg" id="kmsg"></span></div>
@@ -2847,6 +3189,16 @@ footer .new{color:var(--amber);font-weight:700}
 </section>
 <!-- 보기 -->
 <section class="pane" id="p-view">
+ <div class="fld"><span class="lbl">보기 모드 <span style="color:var(--mut);font-weight:400" id="vhk"></span></span>
+  <div class="seg" id="vseg">
+   <button data-v="mix"><i class="col"><b class="mx"></b></i>혼합</button>
+   <button data-v="tb"><i class="col"><b class="cz"></b><b class="yt"></b></i>위아래 분할</button>
+   <button data-v="lr"><i><b class="cz"></b><b class="yt"></b></i>좌우 분할</button>
+   <button data-v="cz"><i><b class="cz"></b></i>치지직만</button>
+   <button data-v="yt"><i><b class="yt"></b></i>유튜브만</button>
+  </div>
+ </div>
+ <div class="box"><div class="swrow"><span class="t"><b>혼합 보기에서 공평하게 나누기</b><span>한쪽 채팅이 몰려도, 최근 2분 안에 채팅이 있는 다른 쪽 줄을 최소 30%는 남겨요.</span></span><button class="sw" id="fair_share" aria-label="공평하게 나누기 켜기/끄기"></button></div></div>
  <div class="rng"><label for="opacity"><span>글자 불투명도</span><span id="v_opacity"></span></label><input type="range" min="20" max="100" id="opacity"></div>
  <div class="rng"><label for="font_scale"><span>글자 크기</span><span id="v_font_scale"></span></label><input type="range" min="60" max="200" step="5" id="font_scale"></div>
  <div class="rng"><label for="max_lines"><span>보여줄 채팅 줄 수</span><span id="v_max_lines"></span></label><input type="range" min="1" max="50" id="max_lines"></div>
@@ -2875,7 +3227,7 @@ footer .new{color:var(--amber);font-weight:700}
 <footer><span>창을 닫아도 트레이에서 계속 실행돼요</span><span id="upd">새 버전 확인 중…</span></footer>
 <script>
 function api(){ return window.pywebview.api; }
-const HK=['toggle_hotkey','chat_cz_hotkey','chat_yt_hotkey'];
+const HK=['toggle_hotkey','chat_cz_hotkey','chat_yt_hotkey','view_hotkey','bug_hotkey'];
 const PN={cz:'치지직',yt:'유튜브'};
 let state=null, capKey=null, editing=false, stat=null;
 function $(id){ return document.getElementById(id); }
@@ -2902,6 +3254,9 @@ function render(){ const c=state.cfg;
  $('kmsg').className='msg err'; $('kmsg').textContent = errs.length ? '다른 프로그램(또는 v2)이 쓰고 있어요: '+errs.map(i=>c[HK[i-1]]).join(', ') : '';
  for(const k of ['opacity','max_lines','font_scale']){ $(k).value=c[k]; showVal(k); }
  for(const k of ['show_badge','edge_ua_login']) $(k).checked=!!c[k];
+ document.querySelectorAll('#vseg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(c.view_mode||'mix')));
+ $('vhk').textContent='· '+c.view_hotkey+'로 바꾸기'; $('bughk').textContent=c.bug_hotkey;
+ $('fair_share').classList.toggle('on',c.fair_share!==false);
  $('auto_hide').classList.toggle('on',!!c.auto_hide); $('ahrow').style.opacity=c.auto_hide?1:.45; $('auto_hide_sec').value=c.auto_hide_sec;
  const sel=$('preset_hk_mod'); if(!sel.options.length) for(const m of state.mods){ const o=el('option',null,m); o.value=m; sel.appendChild(o); }
  sel.value=c.preset_hk_mod; $('preset_hotkeys').classList.toggle('on',!!c.preset_hotkeys);
@@ -3007,6 +3362,13 @@ $('preset_hk_mod').addEventListener('change', async e=>{ await api().set_value('
 function showVal(k){ const v=$(k).value; $('v_'+k).textContent = k==='max_lines' ? v+'줄' : v+'%'; }
 for(const k of ['opacity','max_lines','font_scale']) $(k).addEventListener('input', e=>{ showVal(k); api().set_value(k, e.target.value); state.cfg[k]=+e.target.value; });
 for(const k of ['show_badge','edge_ua_login']) $(k).addEventListener('change', e=>{ api().set_value(k, e.target.checked); state.cfg[k]=e.target.checked; });
+document.querySelectorAll('#vseg button').forEach(b=>b.onclick=async ()=>{ const v=await api().set_value('view_mode', b.dataset.v); state.cfg.view_mode=v; render(); });
+$('fair_share').onclick=async ()=>{ const v=!(state.cfg.fair_share!==false); await api().set_value('fair_share', v); state.cfg.fair_share=v; render(); };
+async function bugReport(){ const b=$('bugbtn'); b.disabled=true; setMsg('bugmsg','저장 중…',null);
+ try{ const r=await api().bug_report(); const m=$('bugmsg');
+  if(r.ok){ m.className='msg ok'; m.textContent='저장했어요: '+r.path; const a=el('a',null,'열기'); a.onclick=()=>api().open_bug(r.path); m.appendChild(a); }
+  else setMsg('bugmsg',r.msg||'저장 실패',false);
+ }finally{ b.disabled=false; } }
 $('auto_hide').onclick=async ()=>{ const v=!state.cfg.auto_hide; await api().set_value('auto_hide', v); state.cfg.auto_hide=v; render(); };
 $('auto_hide_sec').addEventListener('change', async e=>{ const v=await api().set_value('auto_hide_sec', e.target.value); if(v!=null){ e.target.value=v; state.cfg.auto_hide_sec=v; } });
 function fillRect(r){ if(!r) return; ['rx','ry','rw','rh'].forEach((id,i)=>$(id).value=r[i]); }
