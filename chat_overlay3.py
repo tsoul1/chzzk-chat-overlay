@@ -1,0 +1,1493 @@
+# -*- coding: utf-8 -*-
+"""
+치지직 + 유튜브 채팅 오버레이 3 (혼합형)
+- 치지직 채팅과 유튜브 라이브 채팅을 한 줄기로 합쳐서, 배경 없이 글자만 게임 위에 보여줍니다.
+  줄 앞에 [치지직] / [YT] 표시가 붙어요. 둘 중 하나만 써도 됩니다.
+- 진짜 채팅 페이지 두 개를 화면 밖 창(WebView2)에 열어 두고 새 채팅을 읽어 옵니다.
+- 치지직 입력 단축키(기본 Ctrl+Enter) / 유튜브 입력 단축키(기본 Ctrl+Shift+Enter)를 누르면
+  입력창이 나타나고, Enter로 그 플랫폼 채팅에 보냅니다. Esc는 취소. 보낸 뒤엔 게임으로 돌아갑니다.
+- 채팅을 치려면 설정창의 [네이버 로그인] / [유튜브(구글) 로그인]으로 한 번씩 로그인하세요.
+"""
+import collections
+import ctypes
+import json
+import os
+import queue
+import re
+import shutil
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from ctypes import wintypes
+
+import webview
+
+APP_NAME = "치지직+유튜브 채팅 오버레이 3"
+APP_ID = "ChzzkChatOverlay3"
+V2_ID = "ChzzkChatOverlay2"
+OVERLAY_TITLE = "ChzzkChatOverlay3-View"
+DEFAULTS = {
+    "chzzk_input": "",       # 사용자가 넣은 치지직 주소/ID
+    "youtube_input": "",     # 사용자가 넣은 유튜브 주소/영상 ID/@핸들
+    "toggle_hotkey": "Alt+Q",
+    "chat_cz_hotkey": "Ctrl+Enter",
+    "chat_yt_hotkey": "Ctrl+Shift+Enter",
+    "opacity": 100,
+    "max_lines": 15,
+    "font_scale": 100,
+    "show_badge": True,
+    "edge_ua_login": False,  # 구글 로그인이 막힐 때 Edge 표준 식별자로 로그인
+    "rect": None,
+    "visible": True,
+}
+HK_KEYS = {1: "toggle_hotkey", 2: "chat_cz_hotkey", 3: "chat_yt_hotkey"}
+ID_TOGGLE, ID_CZ, ID_YT = 1, 2, 3
+PLAT_NAME = {"cz": "치지직", "yt": "유튜브"}
+
+# ---------------------------------------------------------------- 단축키 이름 <-> 가상키
+MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
+MOD_NAMES = [("Ctrl", MOD_CONTROL), ("Shift", MOD_SHIFT), ("Alt", MOD_ALT), ("Win", MOD_WIN)]
+VK_NAMES = {}
+for _c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+    VK_NAMES[ord(_c)] = _c
+for _d in range(10):
+    VK_NAMES[0x30 + _d] = str(_d)
+    VK_NAMES[0x60 + _d] = f"Num{_d}"
+for _f in range(1, 25):
+    VK_NAMES[0x6F + _f] = f"F{_f}"
+VK_NAMES.update({
+    0x08: "Backspace", 0x09: "Tab", 0x0D: "Enter", 0x13: "Pause", 0x20: "Space",
+    0x21: "PageUp", 0x22: "PageDown", 0x23: "End", 0x24: "Home",
+    0x25: "Left", 0x26: "Up", 0x27: "Right", 0x28: "Down",
+    0x2D: "Insert", 0x2E: "Delete", 0x91: "ScrollLock",
+    0x6A: "NumMul", 0x6B: "NumPlus", 0x6D: "NumMinus", 0x6E: "NumDot", 0x6F: "NumDiv",
+    0xBA: ";", 0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".", 0xBF: "/",
+    0xC0: "`", 0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'",
+})
+NAME_VK = {v.upper(): k for k, v in VK_NAMES.items()}
+
+
+def parse_hotkey(text):
+    if not text:
+        return None
+    parts = [p.strip() for p in text.split("+")]
+    if any(not p for p in parts):
+        return None
+    mods = 0
+    for p in parts[:-1]:
+        m = dict((n.upper(), v) for n, v in MOD_NAMES).get(p.upper())
+        if m is None:
+            return None
+        mods |= m
+    vk = NAME_VK.get(parts[-1].upper())
+    if vk is None:
+        return None
+    return mods, vk
+
+
+# ---------------------------------------------------------------- Win32
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+HWND = wintypes.HWND
+LONG_PTR = ctypes.c_ssize_t
+
+
+def _sig(fn, res, *args):
+    fn.restype = res
+    fn.argtypes = args
+    return fn
+
+
+_sig(user32.RegisterHotKey, wintypes.BOOL, HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT)
+_sig(user32.UnregisterHotKey, wintypes.BOOL, HWND, ctypes.c_int)
+_sig(user32.GetMessageW, wintypes.BOOL, ctypes.POINTER(wintypes.MSG), HWND, wintypes.UINT, wintypes.UINT)
+_sig(user32.PeekMessageW, wintypes.BOOL, ctypes.POINTER(wintypes.MSG), HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT)
+_sig(user32.PostThreadMessageW, wintypes.BOOL, wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+_sig(user32.GetForegroundWindow, HWND)
+_sig(user32.SetForegroundWindow, wintypes.BOOL, HWND)
+_sig(user32.BringWindowToTop, wintypes.BOOL, HWND)
+_sig(user32.ShowWindow, wintypes.BOOL, HWND, ctypes.c_int)
+_sig(user32.IsWindow, wintypes.BOOL, HWND)
+_sig(user32.IsWindowVisible, wintypes.BOOL, HWND)
+_sig(user32.SetWindowPos, wintypes.BOOL, HWND, HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT)
+_sig(user32.GetWindowThreadProcessId, wintypes.DWORD, HWND, ctypes.POINTER(wintypes.DWORD))
+_sig(user32.AttachThreadInput, wintypes.BOOL, wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+_sig(user32.MessageBeep, wintypes.BOOL, wintypes.UINT)
+_sig(user32.GetCursorPos, wintypes.BOOL, ctypes.POINTER(wintypes.POINT))
+_sig(user32.GetAsyncKeyState, ctypes.c_short, ctypes.c_int)
+_sig(user32.GetSystemMetrics, ctypes.c_int, ctypes.c_int)
+_get_long = _sig(user32.GetWindowLongPtrW, LONG_PTR, HWND, ctypes.c_int)
+_set_long = _sig(user32.SetWindowLongPtrW, LONG_PTR, HWND, ctypes.c_int, LONG_PTR)
+_sig(kernel32.GetCurrentThreadId, wintypes.DWORD)
+_sig(kernel32.CreateMutexW, wintypes.HANDLE, ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+
+WM_HOTKEY, WM_APP_REREGISTER = 0x0312, 0x8001
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE = \
+    0x20, 0x80000, 0x80, 0x40000, 0x08000000
+SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNA = 0, 4, 8
+HWND_TOPMOST = -1
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x1, 0x2, 0x10
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
+
+
+def force_foreground(h):
+    if not h or not user32.IsWindow(h):
+        return
+    fg = user32.GetForegroundWindow()
+    if fg == h:
+        return
+    cur = kernel32.GetCurrentThreadId()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    attached = bool(fg_tid and fg_tid != cur and user32.AttachThreadInput(cur, fg_tid, True))
+    try:
+        user32.BringWindowToTop(h)
+        user32.SetForegroundWindow(h)
+    finally:
+        if attached:
+            user32.AttachThreadInput(cur, fg_tid, False)
+
+
+class HotkeyThread(threading.Thread):
+    """RegisterHotKey는 메시지 루프가 있는 스레드에서 해야 해서 따로 돌림."""
+
+    def __init__(self, events):
+        super().__init__(daemon=True)
+        self.events = events
+        self.tid = None
+        self.ready = threading.Event()
+        self._done = threading.Event()
+        self._request = {}
+        self._errors = {}
+        self._registered = set()
+
+    def run(self):
+        self.tid = kernel32.GetCurrentThreadId()
+        msg = wintypes.MSG()
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        self.ready.set()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_HOTKEY:
+                self.events.put(int(msg.wParam))
+            elif msg.message == WM_APP_REREGISTER:
+                self._apply()
+        for i in self._registered:
+            user32.UnregisterHotKey(None, i)
+
+    def _apply(self):
+        for i in list(self._registered):
+            user32.UnregisterHotKey(None, i)
+        self._registered.clear()
+        errors = {}
+        for hid, (mods, vk) in self._request.items():
+            if user32.RegisterHotKey(None, hid, mods | MOD_NOREPEAT, vk):
+                self._registered.add(hid)
+            else:
+                errors[hid] = ctypes.get_last_error()
+        self._errors = errors
+        self._done.set()
+
+    def set_hotkeys(self, mapping):
+        self.ready.wait(2)
+        self._request = dict(mapping)
+        self._done.clear()
+        user32.PostThreadMessageW(self.tid, WM_APP_REREGISTER, 0, 0)
+        self._done.wait(2)
+        return dict(self._errors)
+
+
+# ---------------------------------------------------------------- 설정/로그
+def data_dir(app_id=APP_ID):
+    d = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), app_id)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(os.path.join(data_dir(), "config.json"), encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    for k in HK_KEYS.values():
+        if not parse_hotkey(cfg.get(k)):
+            cfg[k] = DEFAULTS[k]
+    cfg["opacity"] = max(20, min(100, int(cfg.get("opacity", 100))))
+    cfg["max_lines"] = max(1, min(100, int(cfg.get("max_lines", 15))))
+    cfg["font_scale"] = max(60, min(200, int(cfg.get("font_scale", 100))))
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        with open(os.path.join(data_dir(), "config.json"), "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def log(msg):
+    try:
+        p = os.path.join(data_dir(), "debug.log")
+        if os.path.exists(p) and os.path.getsize(p) > 512 * 1024:
+            os.replace(p, p + ".old")
+        with open(p, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+
+def copy_v2_login(storage):
+    """v3를 처음 켤 때 v2의 로그인 정보(WebView2 프로필)를 복사해 와서 네이버 로그인을 다시 안 해도 되게 함.
+    v2 폴더는 읽기만 함."""
+    if os.path.exists(storage):
+        return
+    src = os.path.join(os.environ.get("APPDATA") or "", V2_ID, "webview")
+    if not os.path.isdir(src):
+        return
+    skip = {"Cache", "Code Cache", "GPUCache", "CacheStorage", "ScriptCache", "GrShaderCache",
+            "ShaderCache", "DawnCache", "DawnGraphiteCache", "DawnWebGPUCache", "Crashpad", "lockfile"}
+    try:
+        shutil.copytree(src, storage, ignore=lambda d, names: [n for n in names if n in skip],
+                        ignore_dangling_symlinks=True, dirs_exist_ok=False)
+        log("v2 로그인 정보 복사함")
+    except shutil.Error as e:   # 일부 파일(사용 중) 실패는 무시
+        log(f"v2 로그인 정보 일부 복사 실패: {str(e)[:200]}")
+    except OSError as e:
+        log(f"v2 로그인 정보 복사 실패: {e!r}")
+
+
+# ---------------------------------------------------------------- 주소 해석
+def normalize_chzzk(text):
+    """치지직 채널 주소/ID -> 채팅 팝업 주소. 빈 값이면 ''. 알아볼 수 없으면 None."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    m = re.search(r"\b([0-9a-f]{32})\b", text, re.I)
+    if m:
+        return f"https://chzzk.naver.com/live/{m.group(1).lower()}/chat"
+    return None
+
+
+YT_ID = r"[A-Za-z0-9_-]{11}"
+
+
+def parse_youtube(text):
+    """-> ('none'|'video'|'channel'|'bad', 값). 값은 영상 ID 또는 채널 경로(@핸들, channel/UC...)."""
+    t = (text or "").strip()
+    if not t:
+        return "none", None
+    for pat in (r"[?&]v=(" + YT_ID + r")", r"youtu\.be/(" + YT_ID + r")",
+                r"youtube\.com/(?:live|shorts|embed)/(" + YT_ID + r")"):
+        m = re.search(pat, t)
+        if m:
+            return "video", m.group(1)
+    m = re.search(r"youtube\.com/(@[^/?#\s]+|channel/UC[A-Za-z0-9_-]{22}|c/[^/?#\s]+|user/[^/?#\s]+)", t)
+    if m:
+        return "channel", urllib.parse.unquote(m.group(1))
+    if t.startswith("@") and len(t) > 1 and not re.search(r"[/?#\s]", t):
+        return "channel", t
+    if re.fullmatch(r"UC[A-Za-z0-9_-]{22}", t):
+        return "channel", "channel/" + t
+    if re.fullmatch(YT_ID, t):
+        return "video", t
+    return "bad", None
+
+
+def yt_chat_url(video_id):
+    return f"https://www.youtube.com/live_chat?v={video_id}&is_popout=1"
+
+
+def resolve_youtube_live(path):
+    """채널 경로 -> 지금 방송 중인 영상 ID (없으면 None)."""
+    url = "https://www.youtube.com/" + urllib.parse.quote(path, safe="/@") + "/live"
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                      "Chrome/130.0.0.0 Safari/537.36",
+        "Accept-Language": "ko-KR,ko;q=0.9", "Cookie": "CONSENT=YES+1"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        html = r.read().decode("utf-8", "replace")
+    m = re.search(r'<link rel="canonical" href="https://www\.youtube\.com/watch\?v=(' + YT_ID + ')"', html)
+    if m and ('"isLiveNow":true' in html or '"isLive":true' in html):
+        return m.group(1)
+    return None
+
+
+# ---------------------------------------------------------------- 원본 채팅 페이지에 넣는 스크립트 (읽기 + 보내기)
+SOURCE_JS = r"""
+(function(P, N){
+  if (window.__src) { window.__src.N = N; return 'again'; }
+  const S = window.__src = {P: P, N: N, seen: new WeakSet(), ids: new Set(), started: false, q: [], logged: null, ok: null, recent: new Map()};
+  const api = () => (window.pywebview && window.pywebview.api) || null;
+  function parts(el) {
+    const out = [];
+    (function walk(n) {
+      for (const c of n.childNodes) {
+        if (c.nodeType === 3) { if (c.nodeValue) out.push(c.nodeValue); }
+        else if (c.nodeType === 1) {
+          if (c.tagName === 'IMG') {
+            const s = c.currentSrc || c.src || '';
+            if (/^https:\/\//.test(s)) out.push({i: s, a: c.alt || ''}); else if (c.alt) out.push(c.alt);
+          } else if (!/^(STYLE|SCRIPT|BUTTON)$/.test(c.tagName)) walk(c);
+        }
+      }
+    })(el);
+    return out;
+  }
+  const txt = ps => ps.map(x => typeof x === 'string' ? x : '').join('').trim();
+  if (P === 'cz') {
+    S.items = () => [...document.querySelectorAll('[class*="_chatting_message_"]')].reverse();   // column-reverse: DOM 맨 앞이 최신
+    S.key = el => null;
+    S.extract = el => {
+      const nk = el.querySelector('[class*="_nickname_"] [class*="_text_"]') || el.querySelector('[class*="_nickname_"]');
+      const ce = el.querySelector('[class*="_nickname_"][style*="color"]');
+      const te = [...el.children].find(c => /_text_/.test(c.className));
+      if (!nk || !te) return null;
+      const p = parts(te);
+      if (!p.length) return null;
+      return {n: nk.textContent.trim(), c: ce ? ce.style.color : '', p: p};
+    };
+    // 로그인하면 입력창이 PRE(contenteditable)로 바뀜. 로그인 전엔 textarea(_not_login_)
+    S.input = () => document.querySelector('pre[class*="_input_"], [class*="_input_"][contenteditable]:not([contenteditable="false"])')
+                 || document.querySelector('textarea[class*="_input_"]');
+    S.isLogged = () => { const e = S.input(); return !!(e && !/not_login/.test(e.className) && !e.disabled && (e.isContentEditable || e.tagName === 'TEXTAREA')); };
+    S.sendBtn = () => document.querySelector('button[class*="_send_button_"]');
+  } else {
+    S.items = () => [...document.querySelectorAll('yt-live-chat-item-list-renderer #items > *')];
+    S.key = el => el.id || null;
+    S.extract = el => {
+      const tag = el.tagName;
+      if (!/TEXT-MESSAGE|PAID-MESSAGE|PAID-STICKER|MEMBERSHIP-ITEM/.test(tag)) return {skip: true};
+      const ne = el.querySelector('#author-name');
+      const me = el.querySelector('#message');
+      const amt = el.querySelector('#purchase-amount, #purchase-amount-chip');
+      const p = me ? parts(me) : [];
+      const a = amt ? amt.textContent.trim() : '';
+      if (/MEMBERSHIP/.test(tag) && !p.length) { const h = el.querySelector('#header-subtext'); if (h) p.push(h.textContent.trim()); }
+      if (!ne || (!p.length && !a)) return null;
+      const t = el.getAttribute('author-type') || '';
+      return {n: ne.textContent.trim(), c: t === 'owner' ? '#ffd600' : t === 'moderator' ? '#5e84f1' : t === 'member' ? '#2ba640' : '', p: p, a: a};
+    };
+    S.input = () => document.querySelector('yt-live-chat-text-input-field-renderer #input[contenteditable]')
+                 || document.querySelector('yt-live-chat-message-input-renderer #input[contenteditable]');
+    S.isLogged = () => !!S.input();
+    S.sendBtn = () => document.querySelector('yt-live-chat-message-input-renderer #send-button button')
+                   || document.querySelector('#send-button button');
+    // '인기 채팅' -> '실시간 채팅'(전체)으로 바꾸기
+    S.liveMode = () => {
+      const sub = document.querySelector('#live-chat-view-selector-sub-menu');
+      if (!sub) return false;
+      const items = sub.querySelectorAll('tp-yt-paper-listbox a');
+      if (items.length >= 2) {
+        if (items[1].getAttribute('aria-selected') === 'true') return true;
+        (items[1].querySelector('tp-yt-paper-item') || items[1]).click(); return 'clicked'; }
+      const b = sub.querySelector('#label, tp-yt-paper-button, yt-dropdown-menu, button'); if (b) b.click();
+      return 'opened';
+    };
+  }
+  S.scan = function() {
+    let list;
+    try { list = S.items(); } catch (e) { return; }
+    const fresh = [];
+    for (const el of list) {
+      const k = S.key(el);
+      if (k ? S.ids.has(k) : S.seen.has(el)) continue;
+      const m = S.extract(el);
+      if (!m) continue;                 // 아직 내용이 안 채워짐 -> 다음에 다시
+      if (k) S.ids.add(k); else S.seen.add(el);
+      if (m.skip) continue;
+      if (P === 'yt') {
+        const sig = m.n + '\u0001' + JSON.stringify(m.p) + '\u0001' + (m.a || ''), now = Date.now();
+        if (S.recent.has(sig) && now - S.recent.get(sig) < 10000) continue;
+        S.recent.set(sig, now);
+        if (S.recent.size > 300) for (const [kk, t] of S.recent) { if (now - t > 10000) S.recent.delete(kk); }
+      }
+      fresh.push(m);
+    }
+    if (S.ids.size > 3000) S.ids = new Set([...S.ids].slice(-1500));
+    let init = false;
+    if (!S.started) { S.started = true; init = true; S.q.push(...fresh.slice(-S.N)); }   // 처음 열었을 때 쌓여 있던 채팅은 마지막 N줄만
+    else S.q.push(...fresh);
+    if (S.q.length && api()) { const b = S.q.splice(0); try { api().push(b, init); } catch (e) {} }
+  };
+  S.status = function() {
+    const logged = S.isLogged(), ok = S.items().length > 0 || !!S.input() || !!document.querySelector('textarea, yt-live-chat-item-list-renderer');
+    if (logged !== S.logged || ok !== S.ok) { S.logged = logged; S.ok = ok; try { api().status({logged: logged, ok: ok}); } catch (e) {} }
+  };
+  // ---- 보내기 (프로그램이 차례로 부름)
+  S.getVal = () => { const e = S.input(); return e ? (e.tagName === 'TEXTAREA' ? e.value : e.innerText) : null; };
+  S.focusInput = function() {
+    const e = S.input();
+    if (!e) return 'noinput';
+    if (!S.isLogged()) return 'nologin';
+    e.focus();
+    if (e.tagName === 'TEXTAREA') { e.select(); }
+    else { const r = document.createRange(); r.selectNodeContents(e); const s = getSelection(); s.removeAllRanges(); s.addRange(r); }
+    if ((S.getVal() || '').length) document.execCommand('delete');
+    return document.activeElement === e ? 'ok' : 'ok-nofocus';
+  };
+  S.jsInsert = function(t) {
+    const e = S.input(); if (!e) return false;
+    e.focus();
+    if (e.tagName === 'TEXTAREA') {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(e, t);
+      e.dispatchEvent(new Event('input', {bubbles: true}));
+    } else document.execCommand('insertText', false, t);
+    return true;
+  };
+  S.posted = function(t) {   // 최근 채팅 줄 중에 방금 보낸 글이 있는지
+    const items = S.items().slice(-15);
+    return items.some(el => { const m = S.extract(el); return m && !m.skip && txt(m.p).replace(/\s+/g, ' ') === t.trim().replace(/\s+/g, ' '); });
+  };
+  S.diag = function() {
+    const b = S.sendBtn();
+    const dl = [...document.querySelectorAll('[role=dialog],[role=alertdialog],[class*="_modal_"],[class*="_dialog_"],[class*="_agree"],[class*="popup_layer"],[class*="_tooltip_"]')]
+      .filter(e => e.offsetParent !== null).map(e => e.innerText.replace(/\s+/g, ' ').slice(0, 120));
+    return 'btn=' + (b ? ('disabled=' + b.disabled) : 'none') + ' val=' + JSON.stringify((S.getVal() || '').slice(0, 40)) + ' dialogs=' + JSON.stringify(dl);
+  };
+  S.clickSend = function() { const b = S.sendBtn(); if (b && !b.disabled) { b.click(); return true; } return false; };
+  S.clear = function() { const e = S.input(); if (!e) return; e.focus();
+    if (e.tagName === 'TEXTAREA') { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(e, ''); e.dispatchEvent(new Event('input', {bubbles: true})); }
+    else { document.execCommand('selectAll'); document.execCommand('delete'); } };
+  let timer = null;
+  new MutationObserver(() => { if (!timer) timer = setTimeout(() => { timer = null; S.scan(); }, 250); })
+    .observe(document.documentElement, {childList: true, subtree: true});
+  setInterval(() => { S.scan(); S.status(); }, 1000);
+  // 유튜브: 실시간 채팅으로 바꾼 뒤 읽기 시작 (바꾸는 동안 쌓여 있던 채팅이 한꺼번에 들어오지 않게)
+  if (P === 'yt') {
+    S.started = 'wait';
+    let tries = 0;
+    const iv = setInterval(() => {
+      tries++; let r = false; try { r = S.liveMode(); } catch (e) {}
+      if (r === true || tries > 12) {
+        clearInterval(iv);
+        // 지금 있는 채팅을 '본 것'으로 표시만 하고, 마지막 N줄만 보냄
+        S.started = false; S.scan();
+        try { api().log('yt start live=' + r + ' tries=' + tries); } catch (e) {}
+      }
+    }, 700);
+    const origScan = S.scan; S.scan = function() { if (S.started === 'wait') return; origScan(); };
+  } else setTimeout(() => S.scan(), 300);
+  return 'ok';
+})(__P__, __N__);
+"""
+
+# ---------------------------------------------------------------- 오버레이 화면 (자체 페이지)
+OVERLAY_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;background:transparent;overflow:hidden;font-family:'Malgun Gothic','맑은 고딕',sans-serif}
+#list{position:absolute;left:0;right:0;top:0;bottom:0;display:flex;flex-direction:column;justify-content:flex-end;overflow:hidden;padding:4px 6px;box-sizing:border-box}
+.ln{color:#fff;font-weight:bold;font-size:calc(14px * var(--fs));line-height:1.35;margin:1px 0;word-break:break-word;opacity:var(--op);
+ text-shadow:-1px -1px 0 #000,1px -1px 0 #000,-1px 1px 0 #000,1px 1px 0 #000,0 0 4px #000}
+.b{display:inline-block;font-size:.68em;line-height:1.5;padding:0 .4em;margin-right:.35em;border-radius:.35em;vertical-align:.12em;text-shadow:none;letter-spacing:.02em}
+.b.cz{background:#00c896;color:#04150f}.b.yt{background:#ff2b2b;color:#fff}.b.sys{background:#555;color:#fff}
+html.nobadge .b.cz,html.nobadge .b.yt{display:none}
+.nk{margin-right:.4em}.amt{color:#ffd54a;margin-right:.4em}
+.ln img{height:1.45em;vertical-align:middle;margin:0 1px}
+.ln.sys{color:#ddd;font-weight:normal;font-size:calc(12px * var(--fs))}
+#inbox{display:none;position:absolute;left:4px;right:4px;bottom:4px;background:rgba(0,0,0,.82);border-radius:8px;padding:6px 8px 4px;border:2px solid #00c896}
+#inbox.yt{border-color:#ff2b2b}
+#tgt{font:bold 12px 'Malgun Gothic',sans-serif;color:#00e0a8;margin-bottom:3px}#inbox.yt #tgt{color:#ff6b6b}
+#inp{width:100%;box-sizing:border-box;background:#111;color:#fff;border:1px solid #444;border-radius:5px;padding:6px 7px;font:14px 'Malgun Gothic',sans-serif;outline:none}
+#hint{font:11px 'Malgun Gothic',sans-serif;color:#aaa;margin-top:2px}
+html.chat #inbox{display:block}
+html.chat #list{bottom:84px}
+html.edit body{background:rgba(0,0,0,.45);outline:2px dashed #3fd;outline-offset:-2px}
+#bar,#grip{display:none}
+html.edit #bar{display:flex;position:fixed;z-index:9;left:0;right:0;top:0;height:28px;align-items:center;justify-content:center;background:rgba(0,170,140,.92);color:#fff;font:12px 'Malgun Gothic',sans-serif;cursor:move}
+html.edit #grip{display:block;position:fixed;z-index:9;right:0;bottom:0;width:22px;height:22px;background:linear-gradient(135deg,transparent 50%,#3fd 50%);cursor:nwse-resize}
+</style></head><body>
+<div id="list"></div>
+<div id="inbox"><div id="tgt"></div><input id="inp" maxlength="200" autocomplete="off" spellcheck="false"><div id="hint">Enter: 보내기 · Esc: 취소</div></div>
+<div id="bar" class="pywebview-drag-region">끌어서 이동 · 오른쪽 아래 모서리로 크기 조절</div>
+<div id="grip"></div>
+<script>
+const H=document.documentElement, list=document.getElementById('list'), inp=document.getElementById('inp'), inbox=document.getElementById('inbox');
+const ov=window.ov={mode:'view', target:'cz', max:15};
+const api=()=>window.pywebview&&window.pywebview.api;
+function hue(s){let h=0;for(const ch of s)h=(h*31+ch.charCodeAt(0))>>>0;return 'hsl('+(h%360)+',75%,72%)';}
+function line(m){
+  const d=document.createElement('div'); d.className='ln'+(m.s==='sys'?' sys':'');
+  const b=document.createElement('span'); b.className='b '+m.s; b.textContent=m.s==='cz'?'치지직':m.s==='yt'?'YT':'알림'; d.appendChild(b);
+  if(m.n){const n=document.createElement('span'); n.className='nk'; n.textContent=m.n; n.style.color=m.c||hue(m.n); d.appendChild(n);}
+  if(m.a){const a=document.createElement('span'); a.className='amt'; a.textContent=m.a; d.appendChild(a);}
+  for(const p of (m.p||[])){
+    if(typeof p==='string') d.appendChild(document.createTextNode(p));
+    else if(p&&p.i&&/^https:\/\//.test(p.i)){const im=document.createElement('img'); im.src=p.i; im.alt=p.a||''; im.referrerPolicy='no-referrer'; d.appendChild(im);}
+  }
+  return d;
+}
+ov.add=function(arr){ for(const m of arr) list.appendChild(line(m)); ov.trim(); };
+ov.trim=function(){ while(list.children.length>ov.max) list.removeChild(list.firstChild); };
+ov.sys=function(text,ms){ const d=line({s:'sys',p:[text]}); list.appendChild(d); ov.trim(); if(ms) setTimeout(()=>d.remove(),ms); };
+ov.cfg=function(c){ ov.max=c.max_lines||15; H.style.setProperty('--op',c.opacity/100); H.style.setProperty('--fs',c.font_scale/100); H.classList.toggle('nobadge',!c.show_badge); ov.trim(); };
+ov.setMode=function(m,t){
+  ov.mode=m; if(t) ov.target=t;
+  H.classList.toggle('chat',m==='chat'); H.classList.toggle('edit',m==='edit');
+  if(m==='chat'){ inbox.classList.toggle('yt',ov.target==='yt'); document.getElementById('tgt').textContent=(ov.target==='yt'?'유튜브':'치지직')+' 채팅에 보내기';
+    inp.value=''; setTimeout(()=>inp.focus(),20); setTimeout(()=>inp.focus(),200); }
+  else { inp.blur(); }
+  if(m==='edit' && !list.children.length){ ov.sys('(위치 조정용 예시 줄)'); }
+};
+document.getElementById('grip').addEventListener('mousedown',e=>{ if(e.button!==0)return; e.preventDefault(); api().native_resize(); });
+inp.addEventListener('keydown',e=>{
+  if(ov.mode!=='chat') return;
+  if(e.key==='Escape'){ e.preventDefault(); inp.value=''; api().chat_done(); }
+  else if(e.key==='Enter' && !e.shiftKey && !e.isComposing && e.keyCode!==229){
+    e.preventDefault(); const t=inp.value.trim(); inp.value='';
+    if(t) api().send(ov.target,t); api().chat_done();
+  }
+});
+H.style.setProperty('--op',1); H.style.setProperty('--fs',1);
+window.addEventListener('pywebviewready',()=>{ try{api().ready();}catch(e){} });
+</script></body></html>"""
+
+BLANK_HTML = "<!DOCTYPE html><html><body style='font:13px sans-serif'>비어 있음</body></html>"
+
+
+# ---------------------------------------------------------------- 앱
+class OverlayApi:
+    def __init__(self, app):
+        self._app = app
+
+    def ready(self):
+        self._app.overlay_ready()
+
+    def chat_done(self):
+        self._app.exit_chat()
+
+    def send(self, target, text):
+        self._app.send_async(target, text)
+
+    def native_resize(self):
+        self._app.native_resize()
+
+    def log(self, msg):
+        log("[overlay] " + str(msg)[:300])
+
+
+class SourceApi:
+    def __init__(self, app, plat):
+        self._app = app
+        self._p = plat
+
+    def push(self, msgs, init=False):
+        self._app.on_msgs(self._p, msgs, bool(init))
+
+    def status(self, st):
+        self._app.on_src_status(self._p, st)
+
+    def log(self, msg):
+        log(f"[{self._p}] " + str(msg)[:300])
+
+
+class SettingsApi:
+    def __init__(self, app):
+        self._app = app
+
+    def get_state(self):
+        a = self._app
+        return {"cfg": a.cfg, "errors": {str(k): v for k, v in a.hk_errors.items()}, "rect": a.get_rect(), "st": a.src_state}
+
+    def get_status(self):
+        return self._app.src_state
+
+    def get_rect(self):
+        return self._app.get_rect()
+
+    def set_rect(self, x, y, w, h):
+        try:
+            self._app.set_rect(x, y, w, h)
+        except (TypeError, ValueError):
+            pass
+        return self._app.get_rect()
+
+    def set_source(self, plat, text):
+        return self._app.set_source(plat, text)
+
+    def capture(self, on):
+        self._app.suspend_hotkeys(bool(on))
+
+    def set_hotkey(self, key, text):
+        a = self._app
+        if key not in HK_KEYS.values() or not parse_hotkey(text):
+            return {"ok": False, "msg": "쓸 수 없는 키예요."}
+        for k in HK_KEYS.values():
+            if k != key and text.upper() == a.cfg[k].upper():
+                return {"ok": False, "msg": "다른 단축키와 같아요."}
+        old = a.cfg[key]
+        a.cfg[key] = text
+        errs = a.register_hotkeys()
+        if any(HK_KEYS[h] == key for h in errs):
+            a.cfg[key] = old
+            a.register_hotkeys()
+            return {"ok": False, "msg": f"'{text}'는 다른 프로그램(또는 v2)이 쓰고 있어요."}
+        save_config(a.cfg)
+        return {"ok": True}
+
+    def reset_hotkeys(self):
+        for k in HK_KEYS.values():
+            self._app.cfg[k] = DEFAULTS[k]
+        save_config(self._app.cfg)
+        self._app.register_hotkeys()
+        return self.get_state()
+
+    def set_value(self, key, value):
+        if key in ("opacity", "max_lines", "font_scale"):
+            self._app.cfg[key] = int(value)
+        elif key in ("show_badge", "edge_ua_login"):
+            self._app.cfg[key] = bool(value)
+        else:
+            return
+        save_config(self._app.cfg)
+        self._app.push_cfg()
+
+    def set_edit(self, on):
+        self._app.set_mode("edit" if on else "view")
+        return on
+
+    def toggle(self):
+        self._app.toggle_visible()
+
+    def chat(self, plat):
+        self._app.enter_chat(plat)
+
+    def login(self, plat):
+        self._app.open_login(plat)
+
+    def show_source(self, plat):
+        return self._app.show_source(plat)
+
+    def reload(self):
+        self._app.reload_sources()
+
+    def quit(self):
+        self._app.quit()
+
+
+class App:
+    def __init__(self):
+        self.cfg = load_config()
+        self.events = queue.Queue()
+        self.hk = HotkeyThread(self.events)
+        self.hk.start()
+        self.hk_errors = {}
+        self.hwnd = None
+        self.mode = "view"
+        self.target = "cz"
+        self.prev_hwnd = None
+        self.visible = bool(self.cfg.get("visible", True))
+        self.keyed = False
+        self.lock = threading.RLock()
+        self.js_lock = threading.Lock()
+        self.history = collections.deque(maxlen=120)
+        self.ov_ready = False
+        self.login_wins = {}
+        self.src_url = {"cz": "", "yt": ""}
+        self.src_state = {"cz": {"url": "", "logged": None, "ok": None, "msg": ""},
+                          "yt": {"url": "", "logged": None, "ok": None, "msg": ""}}
+        self.src_shown = {"cz": False, "yt": False}
+        self.src_hwnd = {}
+        self.sending = threading.Lock()
+
+        # 치지직 주소
+        cz = normalize_chzzk(self.cfg.get("chzzk_input"))
+        self.src_url["cz"] = cz or ""
+        # 유튜브: 영상 ID면 바로, 채널이면 방송 중인 영상을 찾은 뒤 엶
+        kind, val = parse_youtube(self.cfg.get("youtube_input"))
+        if kind == "video":
+            self.src_url["yt"] = yt_chat_url(val)
+        self.yt_kind, self.yt_val = kind, val
+
+        self.overlay = webview.create_window(
+            OVERLAY_TITLE, html=OVERLAY_HTML, js_api=OverlayApi(self), width=420, height=600,
+            transparent=True, frameless=True, on_top=True, focus=False, easy_drag=False, shadow=False)
+        # 원본 채팅 페이지 두 개: 화면 밖에 둠 (숨김 창으로 두면 치지직이 채팅을 안 그려서)
+        self.off_x = user32.GetSystemMetrics(SM_XVIRTUALSCREEN) - 3000
+        self.off_y = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        self.src = {}
+        for p in ("cz", "yt"):
+            url = self.src_url[p]
+            self.src[p] = webview.create_window(
+                f"{APP_ID}-원본-{PLAT_NAME[p]}", url=url or None, html=None if url else BLANK_HTML,
+                js_api=SourceApi(self, p), width=440, height=760, x=self.off_x, y=self.off_y, focus=False)
+            self.src_state[p]["url"] = url
+        self.settings = webview.create_window(
+            APP_NAME + " - 설정", html=SETTINGS_HTML, js_api=SettingsApi(self),
+            width=500, height=860, resizable=True)
+        self.overlay.events.loaded += self._on_loaded
+        for p in ("cz", "yt"):
+            self.src[p].events.loaded += (lambda p=p: self._src_loaded(p))
+        self.settings.events.closed += self.quit
+
+    # ---------------- 공통
+    def _ui(self, fn, win=None):
+        """WinForms UI 스레드에서 실행."""
+        from System import Action
+        form = (win or self.overlay).native
+        if form is None:
+            return None
+        result = {}
+
+        def run():
+            try:
+                result["v"] = fn(form)
+            except Exception as e:  # noqa
+                log(f"ui 오류: {e!r}")
+        form.Invoke(Action(run))
+        return result.get("v")
+
+    def _ov_js(self, code):
+        if not self.ov_ready:
+            return
+        try:
+            with self.js_lock:
+                self.overlay.evaluate_js(code)
+        except Exception as e:  # noqa
+            log(f"오버레이 스크립트 오류: {e!r}")
+
+    def start(self):
+        self.prev_hwnd = user32.GetForegroundWindow()
+        self.register_hotkeys()
+        threading.Thread(target=self._loop, daemon=True).start()
+        threading.Thread(target=self._src_loop, daemon=True).start()
+        threading.Thread(target=self._yt_resolver, daemon=True).start()
+        if os.environ.get("CCO3_DEBUG"):
+            threading.Thread(target=self._debug_loop, daemon=True).start()
+        log("시작")
+
+    def _debug_loop(self):
+        """개발용: data 폴더의 cmd.txt 명령 실행 + 오버레이 내용 기록."""
+        cmdf = os.path.join(data_dir(), "cmd.txt")
+        while True:
+            time.sleep(1)
+            try:
+                if os.path.exists(cmdf):
+                    with open(cmdf, encoding="utf-8") as f:
+                        cmd = f.read().strip()
+                    os.remove(cmdf)
+                    log(f"[debug] cmd {cmd}")
+                    if cmd.startswith("insert "):      # 입력창에 넣어 보기만 하고 지움 (보내지 않음)
+                        _, p, text = cmd.split(" ", 2)
+                        w = self.src[p]
+                        r = w.evaluate_js("window.__src ? window.__src.focusInput() : 'noscript'")
+                        self._cdp(p, "Input.insertText", {"text": text})
+                        time.sleep(0.5)
+                        v = w.evaluate_js("window.__src.getVal()")
+                        btn = w.evaluate_js("(()=>{const b=window.__src.sendBtn(); return b ? (b.outerHTML.slice(0,160)+' disabled='+b.disabled) : null})()")
+                        w.evaluate_js("window.__src.clear()")
+                        v2 = w.evaluate_js("window.__src.getVal()")
+                        log(f"[debug] insert focus={r} val={v!r} btn={btn} after_clear={v2!r}")
+                    elif cmd.startswith("chat "):
+                        self.enter_chat(cmd.split()[1])
+                    elif cmd == "done":
+                        self.exit_chat()
+                    elif cmd.startswith("js "):
+                        _, p, code = cmd.split(" ", 2)
+                        w = self.overlay if p == "ov" else self.src[p]
+                        log(f"[debug] js -> {str(w.evaluate_js(code))[:1500]}")
+                    elif cmd == "dump":
+                        t = self.overlay.evaluate_js("document.getElementById('list').innerText")
+                        log(f"[debug] overlay:\n{t}")
+            except Exception as e:  # noqa
+                log(f"[debug] 오류 {e!r}")
+
+    # ---------------- 오버레이 창
+    def _on_loaded(self):
+        try:
+            if not self.keyed:
+                from System.Drawing import Color
+
+                def key(f):
+                    f.BackColor = Color.FromArgb(1, 1, 1)
+                    f.TransparencyKey = Color.FromArgb(1, 1, 1)
+                self._ui(key)
+                self.keyed = True
+            self.hwnd = int(self._ui(lambda f: f.Handle.ToInt64()) or 0) or None
+            log(f"오버레이 hwnd={self.hwnd}")
+            if not getattr(self, "_placed", False):
+                self._placed = True
+                threading.Thread(target=self._place, daemon=True).start()
+            self._apply_style()
+            if not self.visible:
+                user32.ShowWindow(self.hwnd, SW_HIDE)
+            if self.mode == "view" and self.prev_hwnd:
+                force_foreground(self.prev_hwnd)
+        except Exception as e:  # noqa
+            log(f"로드 처리 오류: {e!r}")
+
+    def overlay_ready(self):
+        if self.ov_ready:
+            return
+        self.ov_ready = True
+        self.push_cfg()
+        if self.history:
+            self._ov_js("ov.add(" + json.dumps(list(self.history)[-self.cfg["max_lines"]:], ensure_ascii=False) + ")")
+        else:
+            msgs = []
+            if not self.src_url["cz"] and self.yt_kind == "none":
+                msgs.append("설정창에서 치지직 / 유튜브 주소를 넣어 주세요.")
+            for m in msgs:
+                self._ov_js(f"ov.sys({json.dumps(m)})")
+        self._ov_js(f"ov.setMode({json.dumps(self.mode)}, {json.dumps(self.target)})")
+
+    def _place(self):
+        rect = self.cfg.get("rect")
+        if not (rect and len(rect) == 4):
+            rect = [100, 100, 420, 600]
+        x, y, w, h = [int(v) for v in rect]
+        for delay in (0.3, 1.0, 2.0, 4.0):
+            time.sleep(delay)
+            if self.mode == "edit":
+                return
+            b = self._ui(lambda f: (f.Bounds.X, f.Bounds.Y, f.Bounds.Width, f.Bounds.Height))
+            if b and tuple(b) != (x, y, w, h):
+                self._ui(lambda f: f.SetBounds(x, y, w, h))
+
+    def push_cfg(self):
+        c = {k: self.cfg[k] for k in ("opacity", "max_lines", "font_scale", "show_badge")}
+        self._ov_js("ov.cfg(" + json.dumps(c) + ")")
+
+    def _apply_style(self):
+        h = self.hwnd
+        if not h:
+            return
+        ex = _get_long(h, GWL_EXSTYLE) | WS_EX_LAYERED | WS_EX_TOOLWINDOW
+        ex &= ~WS_EX_APPWINDOW
+        if self.mode == "view":
+            ex |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+        else:
+            ex &= ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
+        _set_long(h, GWL_EXSTYLE, ex)
+        user32.SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+
+    # ---------------- 원본 채팅 페이지
+    def _src_loaded(self, p):
+        try:
+            h = int(self._ui(lambda f: f.Handle.ToInt64(), self.src[p]) or 0)
+            if h and self.src_hwnd.get(p) != h:
+                self.src_hwnd[p] = h
+                # 작업 표시줄/Alt+Tab에 안 보이게
+                ex = (_get_long(h, GWL_EXSTYLE) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW
+                _set_long(h, GWL_EXSTYLE, ex)
+                if not self.src_shown[p]:
+                    user32.ShowWindow(h, SW_HIDE)
+                    user32.ShowWindow(h, SW_SHOWNOACTIVATE)
+                    self._ui(lambda f: f.SetBounds(self.off_x, self.off_y, 440, 760), self.src[p])
+                if self.prev_hwnd and self.mode == "view":
+                    force_foreground(self.prev_hwnd)
+            self._inject(p)
+        except Exception as e:  # noqa
+            log(f"원본 로드 처리 오류({p}): {e!r}")
+
+    def _inject(self, p):
+        if not self.src_url[p]:
+            return
+        code = SOURCE_JS.replace("__P__", json.dumps(p)).replace("__N__", str(int(self.cfg["max_lines"])))
+        try:
+            r = self.src[p].evaluate_js(code)
+            if r == "ok":
+                log(f"{p}: 읽기 스크립트 넣음")
+        except Exception as e:  # noqa
+            log(f"{p}: 스크립트 주입 오류 {e!r}")
+
+    def _src_loop(self):
+        """페이지가 새로 고쳐지거나 이동해도 읽기 스크립트가 늘 들어 있게."""
+        while True:
+            time.sleep(2.5)
+            for p in ("cz", "yt"):
+                if not self.src_url[p] or self.src[p].native is None:
+                    continue
+                try:
+                    has = self.src[p].evaluate_js("!!window.__src && location.href.indexOf('http') === 0")
+                    if not has:
+                        href = self.src[p].evaluate_js("location.href")
+                        if href and str(href).startswith("http"):
+                            self._inject(p)
+                except Exception as e:  # noqa
+                    log(f"{p}: 확인 오류 {e!r}")
+
+    def _navigate(self, p, url):
+        self.src_url[p] = url or ""
+        st = self.src_state[p]
+        st.update(url=url or "", logged=None, ok=None)
+        win = self.src[p]
+
+        def nav(f):
+            if url:
+                f.webview.CoreWebView2.Navigate(url)
+            else:
+                f.webview.CoreWebView2.NavigateToString(BLANK_HTML)
+            return True
+        if win.native is not None and self._ui(nav, win):
+            return
+        if url:
+            win.load_url(url)
+        else:
+            win.load_html(BLANK_HTML)
+
+    def on_msgs(self, p, msgs, init=False):
+        # 페이지를 다시 불러올 때 다시 들어오는 '처음 N줄'은 이미 보여 준 것이면 뺌
+        seen = {(h["s"], h["n"], json.dumps(h["p"], ensure_ascii=False)) for h in self.history} if init else set()
+        out = []
+        for m in msgs or []:
+            if not isinstance(m, dict):
+                continue
+            item = {"s": p, "n": str(m.get("n", ""))[:60], "c": str(m.get("c", ""))[:40],
+                    "a": str(m.get("a", ""))[:30], "p": m.get("p") or []}
+            if init and (p, item["n"], json.dumps(item["p"], ensure_ascii=False)) in seen:
+                continue
+            out.append(item)
+        if not out:
+            return
+        self.history.extend(out)
+        self._ov_js("ov.add(" + json.dumps(out, ensure_ascii=False) + ")")
+
+    def on_src_status(self, p, st):
+        if isinstance(st, dict):
+            self.src_state[p]["logged"] = st.get("logged")
+            self.src_state[p]["ok"] = st.get("ok")
+            log(f"{p}: 상태 {st}")
+
+    def set_source(self, p, text):
+        text = (text or "").strip()
+        if p == "cz":
+            url = normalize_chzzk(text)
+            if url is None:
+                return {"ok": False, "msg": "치지직 방송 주소나 채널 ID(32자리)를 알아볼 수 없어요."}
+            self.cfg["chzzk_input"] = text
+            save_config(self.cfg)
+            self._navigate("cz", url)
+            self._ov_js(f"ov.sys({json.dumps('치지직: ' + ('채팅 연결 중…' if url else '꺼짐'))}, 4000)")
+            return {"ok": True, "url": url, "msg": "적용됨" if url else "치지직 끔"}
+        kind, val = parse_youtube(text)
+        if kind == "bad":
+            return {"ok": False, "msg": "유튜브 주소/영상 ID/@핸들을 알아볼 수 없어요."}
+        self.cfg["youtube_input"] = text
+        save_config(self.cfg)
+        self.yt_kind, self.yt_val = kind, val
+        if kind == "none":
+            self._navigate("yt", "")
+            self.src_state["yt"]["msg"] = ""
+            return {"ok": True, "url": "", "msg": "유튜브 끔"}
+        if kind == "video":
+            url = yt_chat_url(val)
+            self._navigate("yt", url)
+            self.src_state["yt"]["msg"] = ""
+            self._ov_js(f"ov.sys({json.dumps('유튜브: 채팅 연결 중…')}, 4000)")
+            return {"ok": True, "url": url, "msg": "적용됨"}
+        # 채널: 방송 중인 영상 찾기
+        vid = None
+        try:
+            vid = resolve_youtube_live(val)
+        except Exception as e:  # noqa
+            log(f"유튜브 방송 찾기 오류: {e!r}")
+        self.yt_last_check = time.monotonic()
+        if vid:
+            url = yt_chat_url(vid)
+            self._navigate("yt", url)
+            self.src_state["yt"]["msg"] = f"{val} 방송 찾음"
+            self._ov_js(f"ov.sys({json.dumps('유튜브: ' + val + ' 방송 채팅 연결 중…')}, 4000)")
+            return {"ok": True, "url": url, "msg": f"{val} 지금 방송 찾음"}
+        self._navigate("yt", "")
+        self.src_state["yt"]["msg"] = f"{val}: 지금 방송 중이 아니에요 (1분마다 다시 확인)"
+        return {"ok": True, "url": "", "msg": self.src_state["yt"]["msg"]}
+
+    def _yt_resolver(self):
+        """유튜브 채널로 지정한 경우: 방송 시작/바뀜을 1분마다 확인."""
+        self.yt_last_check = 0
+        while True:
+            try:
+                if self.yt_kind == "channel" and time.monotonic() - self.yt_last_check > 60:
+                    self.yt_last_check = time.monotonic()
+                    vid = resolve_youtube_live(self.yt_val)
+                    cur = self.src_url["yt"]
+                    if vid and yt_chat_url(vid) != cur:
+                        log(f"유튜브 방송 찾음: {vid}")
+                        self._navigate("yt", yt_chat_url(vid))
+                        self.src_state["yt"]["msg"] = f"{self.yt_val} 방송 찾음"
+                        self._ov_js(f"ov.sys({json.dumps('유튜브: ' + self.yt_val + ' 방송 채팅 연결 중…')}, 4000)")
+                    elif not vid and not cur:
+                        self.src_state["yt"]["msg"] = f"{self.yt_val}: 지금 방송 중이 아니에요 (1분마다 다시 확인)"
+            except Exception as e:  # noqa
+                log(f"유튜브 방송 확인 오류: {e!r}")
+            time.sleep(3)
+
+    def reload_sources(self):
+        for p in ("cz", "yt"):
+            if self.src_url[p]:
+                self._navigate(p, self.src_url[p])
+        if self.yt_kind == "channel":
+            self.yt_last_check = 0
+
+    def show_source(self, p):
+        """원본 채팅창을 화면에 꺼내 보기 / 다시 숨기기 (동의 창 누르기, 상태 확인용)."""
+        h = self.src_hwnd.get(p)
+        if not h:
+            return False
+        self.src_shown[p] = not self.src_shown[p]
+        if self.src_shown[p]:
+            ex = _get_long(h, GWL_EXSTYLE) & ~WS_EX_NOACTIVATE
+            _set_long(h, GWL_EXSTYLE, ex)
+            self._ui(lambda f: f.SetBounds(200, 120, 460, 760), self.src[p])
+            force_foreground(h)
+        else:
+            ex = _get_long(h, GWL_EXSTYLE) | WS_EX_NOACTIVATE
+            _set_long(h, GWL_EXSTYLE, ex)
+            self._ui(lambda f: f.SetBounds(self.off_x, self.off_y, 440, 760), self.src[p])
+        return self.src_shown[p]
+
+    # ---------------- 보내기
+    def _cdp(self, p, method, params):
+        def run(f):
+            f.webview.CoreWebView2.CallDevToolsProtocolMethodAsync(method, json.dumps(params))
+            return True
+        return self._ui(run, self.src[p])
+
+    def send_async(self, p, text):
+        threading.Thread(target=self._send, args=(p, str(text)[:200]), daemon=True).start()
+
+    def _send(self, p, text):
+        name = PLAT_NAME.get(p, p)
+        with self.sending:
+            try:
+                r = self._send_inner(p, text)
+            except Exception as e:  # noqa
+                log(f"보내기 오류({p}): {e!r}")
+                r = "error"
+        log(f"보내기 {p}: {r}")
+        msgs = {
+            "ok": None,
+            "nosource": f"{name} 주소가 설정되지 않았어요.",
+            "noscript": f"{name} 채팅이 아직 안 열렸어요. 잠시 뒤 다시 해 보세요.",
+            "noinput": f"{name} 채팅 입력창이 없어요. (설정창 [원본 보기]로 확인)",
+            "nologin": f"{name}에 로그인돼 있지 않아요. 설정창에서 로그인하세요.",
+            "insertfail": f"{name}: 글자를 입력창에 넣지 못했어요.",
+            "stuck": f"{name}: 전송이 안 됐어요 (도배 제한/채팅 규칙 동의 필요 등). 설정창 [원본 보기]로 확인하세요.",
+        }
+        m = msgs.get(r, f"{name}: 보내기 오류")
+        if m:
+            self._ov_js(f"ov.sys({json.dumps('⚠ ' + m)}, 8000)")
+
+    def _send_inner(self, p, text):
+        if not self.src_url.get(p):
+            return "nosource"
+        w = self.src[p]
+        r = w.evaluate_js("window.__src ? window.__src.focusInput() : 'noscript'")
+        if r not in ("ok", "ok-nofocus"):
+            return r or "noscript"
+        # 진짜 키보드 입력처럼(신뢰된 이벤트) 글자 넣기
+        self._cdp(p, "Input.insertText", {"text": text})
+        val = ""
+        for _ in range(6):
+            time.sleep(0.1)
+            val = w.evaluate_js("window.__src.getVal()") or ""
+            if text in val:
+                break
+        if text not in val:
+            w.evaluate_js(f"window.__src.jsInsert({json.dumps(text)})")
+            time.sleep(0.15)
+            val = w.evaluate_js("window.__src.getVal()") or ""
+            if text not in val:
+                w.evaluate_js("window.__src.clear()")
+                return "insertfail"
+        time.sleep(0.1)
+        w.evaluate_js("window.__src.clickSend()")
+        tj = json.dumps(text)
+        for _ in range(12):
+            time.sleep(0.2)
+            if not (w.evaluate_js("window.__src.getVal()") or "").strip():
+                return "ok"
+            if w.evaluate_js(f"window.__src.posted({tj})"):   # 보내졌는데 입력창만 안 비워진 경우: 두 번 보내지 않게
+                w.evaluate_js("window.__src.clear()")
+                return "ok"
+        log(f"보내기 {p}: 버튼 후 상태 {w.evaluate_js('window.__src.diag()')}")
+        # 버튼이 안 먹으면 Enter 키
+        w.evaluate_js("window.__src.input() && window.__src.input().focus()")
+        for t in ("rawKeyDown", "char", "keyUp"):
+            prm = {"type": t, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13}
+            if t == "char":
+                prm["text"] = "\r"
+            self._cdp(p, "Input.dispatchKeyEvent", prm)
+        for _ in range(12):
+            time.sleep(0.2)
+            if not (w.evaluate_js("window.__src.getVal()") or "").strip():
+                return "ok"
+            if w.evaluate_js(f"window.__src.posted({tj})"):
+                w.evaluate_js("window.__src.clear()")
+                return "ok"
+        log(f"보내기 {p}: Enter 후 상태 {w.evaluate_js('window.__src.diag()')}")
+        w.evaluate_js("window.__src.clear()")
+        return "stuck"
+
+    # ---------------- 단축키
+    def register_hotkeys(self):
+        mapping = {hid: parse_hotkey(self.cfg[k]) for hid, k in HK_KEYS.items()}
+        self.hk_errors = dict(self.hk.set_hotkeys(mapping))
+        if self.hk_errors:
+            log(f"단축키 등록 실패: {[self.cfg[HK_KEYS[h]] for h in self.hk_errors]}")
+        return self.hk_errors
+
+    def suspend_hotkeys(self, on):
+        if on:
+            self.hk.set_hotkeys({})
+        else:
+            self.register_hotkeys()
+
+    def _loop(self):
+        last = {}
+        while True:
+            try:
+                hid = self.events.get(timeout=0.5)
+                now = time.monotonic()
+                if now - last.get(hid, 0) < 0.25:
+                    continue
+                last[hid] = now
+                if hid == ID_TOGGLE:
+                    self.toggle_visible()
+                elif hid in (ID_CZ, ID_YT):
+                    p = "cz" if hid == ID_CZ else "yt"
+                    if self.mode == "chat" and self.target == p:
+                        self.exit_chat()
+                    else:
+                        self.enter_chat(p)
+            except queue.Empty:
+                pass
+            except Exception as e:  # noqa
+                log(f"단축키 처리 오류: {e!r}")
+            h = self.hwnd
+            if h and not self.ov_ready and not getattr(self, "_ov_probe", False):
+                self._ov_probe = True   # pywebviewready를 놓친 경우 대비
+                threading.Thread(target=self._probe_overlay, daemon=True).start()
+            if h and self.visible and user32.IsWindowVisible(h):
+                user32.SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+
+    def _probe_overlay(self):
+        try:
+            time.sleep(3)
+            if not self.ov_ready and self.overlay.evaluate_js("typeof window.ov === 'object' && !!window.pywebview") is True:
+                log("오버레이 준비 (확인으로)")
+                self.overlay_ready()
+        except Exception as e:  # noqa
+            log(f"오버레이 확인 오류: {e!r}")
+        finally:
+            self._ov_probe = False
+
+    # ---------------- 동작
+    def toggle_visible(self):
+        with self.lock:
+            if not self.hwnd:
+                return
+            if self.mode == "chat":
+                self.exit_chat()
+            self.visible = not self.visible
+            user32.ShowWindow(self.hwnd, SW_SHOWNA if self.visible else SW_HIDE)
+            if self.visible:
+                self._apply_style()
+            self.cfg["visible"] = self.visible
+            save_config(self.cfg)
+
+    def enter_chat(self, p):
+        with self.lock:
+            if not self.hwnd:
+                return
+            if not self.src_url.get(p):
+                user32.MessageBeep(0x30)
+                self._ov_js(f"ov.sys({json.dumps('⚠ ' + PLAT_NAME[p] + ' 주소가 설정되지 않았어요.')}, 4000)")
+                if not self.visible:
+                    self.toggle_visible()
+                return
+            fg = user32.GetForegroundWindow()
+            if fg and fg != self.hwnd:
+                self.prev_hwnd = fg
+            if not self.visible:
+                self.visible = True
+                user32.ShowWindow(self.hwnd, SW_SHOWNA)
+            if self.mode == "edit":
+                self.set_mode("view")
+            self.mode = "chat"
+            self.target = p
+            self._apply_style()
+            self._ov_js(f"ov.setMode('chat', {json.dumps(p)})")
+            force_foreground(self.hwnd)
+
+            def focus(f):
+                f.Activate()
+                wv = getattr(f, "webview", None)
+                if wv is not None:
+                    wv.Focus()
+            self._ui(focus)
+            self._ov_js(f"ov.setMode('chat', {json.dumps(p)})")
+            log(f"채팅 입력 시작 {p} (이전 창={self.prev_hwnd}, 활성창={user32.GetForegroundWindow()})")
+
+    def exit_chat(self):
+        with self.lock:
+            if self.mode != "chat":
+                return
+            self.mode = "view"
+            self._ov_js("ov.setMode('view')")
+            self._apply_style()
+            if self.prev_hwnd and user32.IsWindow(self.prev_hwnd):
+                force_foreground(self.prev_hwnd)
+
+    def set_mode(self, mode):
+        with self.lock:
+            if mode == "edit":
+                fg = user32.GetForegroundWindow()
+                if fg and fg != self.hwnd:
+                    self.prev_hwnd = fg
+                if not self.visible:
+                    self.toggle_visible()
+            prev = self.mode
+            self.mode = mode
+            if (mode == "edit") != (prev == "edit"):
+                self._set_keyed(mode != "edit")
+            self._apply_style()
+            self._ov_js(f"ov.setMode({json.dumps(mode)})")
+            if mode == "view":
+                self.save_rect()
+
+    def _set_keyed(self, on):
+        from System.Drawing import Color
+
+        def f_(f):
+            if on:
+                f.Opacity = 1.0
+                f.TransparencyKey = Color.FromArgb(1, 1, 1)
+            else:
+                f.TransparencyKey = Color.Empty
+                f.Opacity = 0.85
+            return f.Handle.ToInt64()
+        h = self._ui(f_)
+        if h:
+            self.hwnd = int(h)
+
+    def native_resize(self):
+        if not self.hwnd or getattr(self, "_resizing", False):
+            return
+        self._resizing = True
+        threading.Thread(target=self._resize_loop, daemon=True).start()
+
+    def _resize_loop(self):
+        try:
+            x, y, w0, h0 = self.get_rect()
+            pt0 = wintypes.POINT()
+            user32.GetCursorPos(ctypes.byref(pt0))
+            last = None
+            while user32.GetAsyncKeyState(0x01) & 0x8000:
+                pt = wintypes.POINT()
+                user32.GetCursorPos(ctypes.byref(pt))
+                w = max(160, w0 + pt.x - pt0.x)
+                h = max(120, h0 + pt.y - pt0.y)
+                if (w, h) != last:
+                    last = (w, h)
+                    self._ui(lambda f: f.SetBounds(x, y, w, h))
+                time.sleep(0.015)
+            self.save_rect()
+        except Exception as e:  # noqa
+            log(f"크기 조절 오류: {e!r}")
+        finally:
+            self._resizing = False
+
+    def get_rect(self):
+        b = self._ui(lambda f: (f.Bounds.X, f.Bounds.Y, f.Bounds.Width, f.Bounds.Height))
+        return list(b) if b else self.cfg.get("rect")
+
+    def set_rect(self, x, y, w, h):
+        w, h = max(160, int(w)), max(120, int(h))
+        x, y = int(x), int(y)
+        self._ui(lambda f: f.SetBounds(x, y, w, h))
+        self.save_rect()
+
+    def save_rect(self):
+        if not self.hwnd:
+            return
+        r = self.get_rect()
+        if r:
+            self.cfg["rect"] = [int(v) for v in r]
+            save_config(self.cfg)
+
+    # ---------------- 로그인
+    def open_login(self, p):
+        if p == "cz":
+            url = self.src_url["cz"] or "https://chzzk.naver.com/"
+            login = "https://nid.naver.com/nidlogin.login?url=" + urllib.parse.quote(url, safe="")
+            title = "네이버 로그인 (로그인 후 이 창을 닫으세요)"
+        else:
+            login = ("https://accounts.google.com/ServiceLogin?service=youtube&hl=ko&continue="
+                     + urllib.parse.quote("https://www.youtube.com/", safe=""))
+            title = "유튜브(구글) 로그인 (로그인 후 이 창을 닫으세요)"
+        old = self.login_wins.get(p)
+        if old is not None:
+            try:
+                old.show()
+                return
+            except Exception:  # noqa
+                self.login_wins.pop(p, None)
+        win = webview.create_window(title, login, width=520, height=780)
+        self.login_wins[p] = win
+        state = {"ua_done": False}
+
+        def loaded():
+            # 구글이 막을 때를 위한 선택: Edge 표준 식별자로 바꿔서 다시 열기
+            if p == "yt" and self.cfg.get("edge_ua_login") and not state["ua_done"]:
+                state["ua_done"] = True
+
+                def ua(f):
+                    s = f.webview.CoreWebView2.Settings
+                    cur = s.UserAgent
+                    if "Edg/" not in cur:
+                        m = re.search(r"Chrome/([\d.]+)", cur)
+                        s.UserAgent = cur + f" Edg/{m.group(1) if m else '130.0.0.0'}"
+                        f.webview.CoreWebView2.Navigate(login)
+                    return s.UserAgent
+                log(f"구글 로그인 UA: {self._ui(ua, win)}")
+
+        def closed():
+            self.login_wins.pop(p, None)
+            targets = ("cz",) if p == "cz" else ("yt",)
+            for t in targets:
+                if self.src_url[t]:
+                    self._navigate(t, self.src_url[t])
+        win.events.loaded += loaded
+        win.events.closed += closed
+
+    def quit(self):
+        try:
+            save_config(self.cfg)
+        finally:
+            for w in list(webview.windows):
+                try:
+                    w.destroy()
+                except Exception:  # noqa
+                    pass
+
+
+SETTINGS_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{font:13px 'Malgun Gothic',sans-serif;margin:0;padding:12px 16px;background:#f6f7f9;color:#222}
+h1{font-size:17px;margin:4px 0 10px}
+fieldset{border:1px solid #d5d8de;border-radius:8px;margin:0 0 10px;padding:8px 12px;background:#fff}
+legend{font-weight:bold;padding:0 4px}
+.row{display:flex;align-items:center;gap:8px;margin:6px 0}
+.row label{width:120px;flex:none}
+input[type=text]{flex:1;padding:5px 6px;border:1px solid #bbb;border-radius:4px;min-width:0}
+input[type=range]{flex:1}
+button{padding:5px 10px;border:1px solid #aaa;border-radius:4px;background:#fff;cursor:pointer;white-space:nowrap}
+button:hover{background:#eef}
+.key{min-width:120px;text-align:center;border:1px solid #bbb;border-radius:4px;padding:4px 6px;background:#fafafa}
+.key.cap{background:#fff4c2;border-color:#e0b000}
+.hint{color:#666;font-size:12px;line-height:1.5}
+.err{color:#c00;font-size:12px}.ok{color:#080;font-size:12px}
+.val{width:44px;text-align:right}
+.tag{display:inline-block;font-size:11px;font-weight:bold;padding:0 6px;border-radius:4px;margin-right:4px}
+.tcz{background:#00c896;color:#04150f}.tyt{background:#ff2b2b;color:#fff}
+.st{font-size:12px}
+</style></head><body>
+<h1>치지직 + 유튜브 채팅 오버레이 3</h1>
+<fieldset><legend><span class="tag tcz">치지직</span>채팅</legend>
+ <div class="row"><input type="text" id="cz" placeholder="방송 주소 또는 채널 ID (비워 두면 끔)"><button onclick="setSrc('cz')">적용</button></div>
+ <div id="czmsg" class="hint"></div>
+ <div class="hint">로그인할 때 '로그인 상태 유지'를 켜 두면 다음에 켤 때도 유지돼요.</div>
+ <div class="row"><button onclick="api().login('cz')">네이버 로그인</button><button onclick="showSrc('cz')" id="sbcz">원본 보기</button></div>
+ <div class="st">상태: <b id="stcz">-</b></div>
+</fieldset>
+<fieldset><legend><span class="tag tyt">YT</span>유튜브 라이브 채팅</legend>
+ <div class="row"><input type="text" id="yt" placeholder="라이브 주소, 영상 ID 또는 @채널핸들 (비워 두면 끔)"><button onclick="setSrc('yt')">적용</button></div>
+ <div id="ytmsg" class="hint"></div>
+ <div class="row"><button onclick="api().login('yt')">유튜브(구글) 로그인</button><button onclick="showSrc('yt')" id="sbyt">원본 보기</button></div>
+ <div class="row"><label style="width:auto"><input type="checkbox" id="edge_ua_login"> 구글 로그인이 막히면 체크 후 다시 로그인 (Edge 식별자 사용)</label></div>
+ <div class="st">상태: <b id="styt">-</b></div>
+ <div class="hint">@채널핸들을 넣으면 지금 방송 중인 영상을 자동으로 찾아요(1분마다 확인).</div>
+</fieldset>
+<fieldset><legend>단축키</legend>
+ <div class="row"><label>보이기 / 숨기기</label><span class="key" id="k_toggle_hotkey"></span><button onclick="cap('toggle_hotkey')">변경</button></div>
+ <div class="row"><label>치지직 채팅 입력</label><span class="key" id="k_chat_cz_hotkey"></span><button onclick="cap('chat_cz_hotkey')">변경</button></div>
+ <div class="row"><label>유튜브 채팅 입력</label><span class="key" id="k_chat_yt_hotkey"></span><button onclick="cap('chat_yt_hotkey')">변경</button></div>
+ <div class="row"><button onclick="resetKeys()">기본값으로</button><span id="kmsg" class="hint"></span></div>
+ <div class="hint">입력 단축키 → 입력창이 나타나고 바로 입력. Enter로 보내거나 Esc를 누르면 게임으로 돌아가요.</div>
+</fieldset>
+<fieldset><legend>보기</legend>
+ <div class="row"><label>글자 불투명도</label><input type="range" min="20" max="100" id="opacity"><span class="val" id="v_opacity"></span></div>
+ <div class="row"><label>보여줄 채팅 줄 수</label><input type="range" min="1" max="50" id="max_lines"><span class="val" id="v_max_lines"></span></div>
+ <div class="row"><label>글자 크기</label><input type="range" min="60" max="200" step="5" id="font_scale"><span class="val" id="v_font_scale"></span></div>
+ <div class="row"><label style="width:auto"><input type="checkbox" id="show_badge"> 줄 앞에 [치지직]/[YT] 표시</label></div>
+</fieldset>
+<fieldset><legend>위치 / 크기</legend>
+ <div class="row"><button id="editbtn" onclick="toggleEdit()">위치·크기 조정 시작</button><button onclick="api().toggle()">보이기/숨기기</button><button onclick="api().reload()">채팅 새로고침</button></div>
+ <div class="hint">조정 중에는 초록 막대를 끌어 옮기고 오른쪽 아래 모서리로 크기를 바꾼 뒤 [조정 끝]을 누르세요.</div>
+ <div class="row"><label>숫자로 지정 (px)</label>X<input type="number" id="rx" style="width:62px">Y<input type="number" id="ry" style="width:62px"></div>
+ <div class="row"><label></label>너비<input type="number" id="rw" style="width:62px">높이<input type="number" id="rh" style="width:62px">
+  <button onclick="applyRect()">적용</button><button onclick="loadRect()">현재 값</button></div>
+</fieldset>
+<div class="hint">게임은 '창 전체화면(테두리 없는 창)' 모드여야 위에 보여요. 이 창은 최소화해 두세요. 닫으면 프로그램이 꺼져요.</div>
+<script>
+function api(){ return window.pywebview.api; }
+const HK=['toggle_hotkey','chat_cz_hotkey','chat_yt_hotkey'];
+let state=null, capKey=null, editing=false;
+const CODE={Enter:'Enter',Space:'Space',Tab:'Tab',Backspace:'Backspace',Insert:'Insert',Delete:'Delete',Home:'Home',End:'End',PageUp:'PageUp',PageDown:'PageDown',
+ ArrowLeft:'Left',ArrowRight:'Right',ArrowUp:'Up',ArrowDown:'Down',Pause:'Pause',ScrollLock:'ScrollLock',Backquote:'`',Minus:'-',Equal:'=',BracketLeft:'[',BracketRight:']',
+ Backslash:'\\',Semicolon:';',Quote:"'",Comma:',',Period:'.',Slash:'/',NumpadMultiply:'NumMul',NumpadAdd:'NumPlus',NumpadSubtract:'NumMinus',NumpadDecimal:'NumDot',NumpadDivide:'NumDiv',NumpadEnter:'Enter'};
+function keyName(e){ const c=e.code; if(/^Key[A-Z]$/.test(c)) return c.slice(3); if(/^Digit\d$/.test(c)) return c.slice(5);
+ if(/^Numpad\d$/.test(c)) return 'Num'+c.slice(6); if(/^F\d{1,2}$/.test(c)) return c; return CODE[c]||null; }
+function render(){ const c=state.cfg;
+ document.getElementById('cz').value=c.chzzk_input||''; document.getElementById('yt').value=c.youtube_input||'';
+ for(const k of HK){ const el=document.getElementById('k_'+k); el.textContent=c[k]; el.classList.remove('cap'); }
+ for(const k of ['opacity','max_lines','font_scale']){ document.getElementById(k).value=c[k]; showVal(k); }
+ for(const k of ['show_badge','edge_ua_login']) document.getElementById(k).checked=!!c[k];
+ const errs=Object.keys(state.errors||{}); document.getElementById('kmsg').innerHTML = errs.length ? '<span class="err">다른 프로그램(또는 v2)이 쓰고 있어요: '+errs.map(i=>c[HK[i-1]]).join(', ')+'</span>' : '';
+}
+function showVal(k){ const v=document.getElementById(k).value; document.getElementById('v_'+k).textContent = k==='max_lines' ? v+'줄' : v+'%'; }
+async function load(){ state=await api().get_state(); render(); fillRect(state.rect); renderSt(state.st); }
+async function setSrc(p){ const m=document.getElementById(p+'msg'); m.className='hint'; m.textContent='확인 중…';
+ const r=await api().set_source(p, document.getElementById(p).value);
+ m.className=r.ok?'ok':'err'; m.textContent=r.ok ? (r.msg + (r.url ? ' — '+r.url : '')) : r.msg; }
+async function showSrc(p){ const on=await api().show_source(p); document.getElementById('sb'+p).textContent = on ? '원본 다시 숨기기' : '원본 보기'; }
+function cap(k){ if(capKey) return; capKey=k; api().capture(true); const el=document.getElementById('k_'+k); el.textContent='키를 누르세요… (Esc 취소)'; el.classList.add('cap'); }
+document.addEventListener('keydown', async e=>{ if(!capKey) return; e.preventDefault();
+ if(e.key==='Escape'){ capKey=null; await api().capture(false); return load(); }
+ const n=keyName(e); if(!n) return; const mods=[]; if(e.ctrlKey)mods.push('Ctrl'); if(e.shiftKey)mods.push('Shift'); if(e.altKey)mods.push('Alt'); if(e.metaKey)mods.push('Win');
+ const k=capKey; capKey=null; await api().capture(false);
+ const r=await api().set_hotkey(k,[...mods,n].join('+'));
+ const m = r.ok ? '<span class="ok">변경됨</span>' : '<span class="err">'+r.msg+'</span>'; await load(); document.getElementById('kmsg').innerHTML=m; });
+function fillRect(r){ if(!r) return; ['rx','ry','rw','rh'].forEach((id,i)=>document.getElementById(id).value=r[i]); }
+async function loadRect(){ fillRect(await api().get_rect()); }
+async function applyRect(){ const v=['rx','ry','rw','rh'].map(id=>parseInt(document.getElementById(id).value,10)); if(v.some(isNaN)) return; fillRect(await api().set_rect(...v)); }
+['rx','ry','rw','rh'].forEach(id=>document.getElementById(id).addEventListener('keydown',e=>{ if(e.key==='Enter') applyRect(); }));
+async function resetKeys(){ state=await api().reset_hotkeys(); render(); }
+for(const k of ['opacity','max_lines','font_scale']) document.getElementById(k).addEventListener('input', e=>{ showVal(k); api().set_value(k, e.target.value); });
+for(const k of ['show_badge','edge_ua_login']) document.getElementById(k).addEventListener('change', e=>api().set_value(k, e.target.checked));
+async function toggleEdit(){ editing=!editing; await api().set_edit(editing); document.getElementById('editbtn').textContent = editing ? '조정 끝' : '위치·크기 조정 시작'; loadRect(); }
+function stText(s){ if(!s.url) return [s.msg||'꺼짐','#666'];
+ if(s.ok===null||s.ok===undefined) return ['연결 중…','#666'];
+ if(!s.ok) return ['채팅을 못 읽고 있어요 (원본 보기로 확인)','#c00'];
+ return s.logged ? ['읽는 중 · 로그인됨 (채팅 가능)','#080'] : ['읽는 중 · 로그인 안 됨 (보내려면 로그인)','#b60']; }
+function renderSt(st){ for(const p of ['cz','yt']){ const [t,c]=stText(st[p]); const el=document.getElementById('st'+p); el.textContent=t+(st[p].url&&st[p].msg?' — '+st[p].msg:''); el.style.color=c; } }
+async function poll(){ try{ renderSt(await api().get_status()); }catch(e){} }
+window.addEventListener('pywebviewready', () => { load(); setInterval(poll, 2000); });
+</script></body></html>"""
+
+
+BROWSER_ARGS = ("--disable-background-timer-throttling --disable-renderer-backgrounding "
+                "--disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion")
+
+
+def main():
+    kernel32.CreateMutexW(None, False, "Local\\" + APP_ID)
+    if ctypes.get_last_error() == 183:
+        ctypes.windll.user32.MessageBoxW(None, "이미 실행 중이에요.", APP_NAME, 0x40)
+        return
+    os.environ.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", BROWSER_ARGS)
+    storage = os.path.join(data_dir(), "webview")
+    copy_v2_login(storage)
+    if os.environ.get("CCO3_DEBUG"):
+        import faulthandler
+        main._tb = open(os.path.join(data_dir(), "traceback.txt"), "w")
+        faulthandler.dump_traceback_later(30, repeat=False, file=main._tb)
+    app = App()
+    webview.start(app.start, gui="edgechromium", private_mode=False, storage_path=storage)
+
+
+if __name__ == "__main__":
+    main()
