@@ -32,7 +32,7 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
-APP_VERSION = "3.4.0"
+APP_VERSION = "3.5.0"
 REPO = "tsoul1/chzzk-chat-overlay"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
@@ -54,6 +54,10 @@ DEFAULTS = {
     "show_badge": True,
     "auto_hide": False,      # 채팅이 한동안 없으면 글자를 서서히 숨김
     "auto_hide_sec": 15,
+    "chat_style": "basic",   # 채팅 모양: basic(줄) / a(반투명 상자) / b(꼬리 말풍선) / c(캡슐 테두리)
+    "bg_opacity": 100,       # 상자·말풍선 배경 불투명도 (0이면 배경 없음)
+    "fade_old": False,       # 오래된 줄 서서히 사라지기
+    "fade_sec": 20,
     "edge_ua_login": False,  # 구글 로그인이 막힐 때 Edge 표준 식별자로 로그인
     "presets": [],           # [{name, cz, yt, czn, ytn}] 즐겨찾기
     "recent": [],            # 최근 본 방송 (최대 10개)
@@ -70,6 +74,7 @@ DEFAULTS = {
 HK_KEYS = {1: "toggle_hotkey", 2: "chat_cz_hotkey", 3: "chat_yt_hotkey", 4: "view_hotkey", 5: "bug_hotkey"}
 ID_TOGGLE, ID_CZ, ID_YT, ID_VIEW, ID_BUG = 1, 2, 3, 4, 5
 VIEW_MODES = ("mix", "tb", "lr", "cz", "yt")
+CHAT_STYLES = ("basic", "a", "b", "c")
 VIEW_NAME = {"mix": "혼합", "tb": "위아래 분할", "lr": "좌우 분할", "cz": "치지직만", "yt": "유튜브만"}
 PLAT_NAME = {"cz": "치지직", "yt": "유튜브"}
 PRESET_HID = 10          # 단축키 ID 11..19 = 프리셋 1..9
@@ -258,6 +263,17 @@ def load_config():
     except (TypeError, ValueError):
         cfg["auto_hide_sec"] = 15
     cfg["auto_hide"] = bool(cfg.get("auto_hide", False))
+    if cfg.get("chat_style") not in CHAT_STYLES:
+        cfg["chat_style"] = "basic"
+    try:
+        cfg["bg_opacity"] = max(0, min(100, int(cfg.get("bg_opacity", 100))))
+    except (TypeError, ValueError):
+        cfg["bg_opacity"] = 100
+    try:
+        cfg["fade_sec"] = max(5, min(120, int(cfg.get("fade_sec", 20))))
+    except (TypeError, ValueError):
+        cfg["fade_sec"] = 20
+    cfg["fade_old"] = bool(cfg.get("fade_old", False))
     for k in ("cz_enabled", "yt_enabled", "cz_was_logged", "yt_was_logged", "tray_tip_shown"):
         cfg[k] = bool(cfg.get(k, DEFAULTS[k]))
     cfg["preset_hotkeys"] = bool(cfg.get("preset_hotkeys", True))
@@ -441,6 +457,7 @@ _sig(user32.DispatchMessageW, LRESULT, ctypes.POINTER(wintypes.MSG))
 _sig(kernel32.GetModuleHandleW, wintypes.HMODULE, wintypes.LPCWSTR)
 
 WM_TRAY, WM_CLOSE, WM_DESTROY, WM_NULL = 0x8002, 0x0010, 0x0002, 0x0000
+WM_APP_QUIT = 0x8003
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 0x1, 0x2, 0x4, 0x10
 TRAY_OPEN, TRAY_TOGGLE, TRAY_QUIT = 1, 2, 3
@@ -556,6 +573,9 @@ class Tray(threading.Thread):
                     threading.Thread(target=self.app.open_bug, daemon=True).start()
                 elif ev == 0x0205:                # 오른쪽 클릭: 메뉴
                     self._menu()
+                return 0
+            if msg == WM_APP_QUIT:                # ChzzkChatOverlay3.exe --quit : 정상 종료 (로그인 쿠키 저장됨)
+                self.command(TRAY_QUIT)
                 return 0
             if msg == getattr(self, "msg_recreate", -1) and self._nid is not None:   # 탐색기가 다시 켜짐
                 self._add()
@@ -980,6 +1000,176 @@ try {
 return out;
 """
 
+# ---------------------------------------------------------------- 상자·말풍선 배경 창 (진짜 반투명)
+# 오버레이 창은 색 키(1,1,1) 투명이라 반투명 픽셀이 검게 굳음. 그래서 상자 배경만 따로, 픽셀마다 알파가 있는
+# 레이어드 창(UpdateLayeredWindow)에 그려서 오버레이 바로 뒤에 붙임. 클릭은 통과.
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+
+class BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte),
+                ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
+
+
+_sig(user32.GetDC, wintypes.HDC, HWND)
+_sig(user32.ReleaseDC, ctypes.c_int, HWND, wintypes.HDC)
+_sig(gdi32.CreateCompatibleDC, wintypes.HDC, wintypes.HDC)
+_sig(gdi32.DeleteDC, wintypes.BOOL, wintypes.HDC)
+_sig(gdi32.SelectObject, wintypes.HGDIOBJ, wintypes.HDC, wintypes.HGDIOBJ)
+_sig(gdi32.DeleteObject, wintypes.BOOL, wintypes.HGDIOBJ)
+_sig(user32.UpdateLayeredWindow, wintypes.BOOL, HWND, wintypes.HDC, ctypes.POINTER(wintypes.POINT),
+     ctypes.POINTER(wintypes.SIZE), wintypes.HDC, ctypes.POINTER(wintypes.POINT), wintypes.DWORD,
+     ctypes.POINTER(BLENDFUNCTION), wintypes.DWORD)
+_sig(user32.GetWindowRect, wintypes.BOOL, HWND, ctypes.POINTER(wintypes.RECT))
+_sig(user32.GetWindow, HWND, HWND, wintypes.UINT)
+
+
+class Backdrop(threading.Thread):
+    def __init__(self, app):
+        super().__init__(daemon=True)
+        self.app = app
+        self.hwnd = None
+        self.ok = False
+        self.want = None          # (css 너비, css 높이, [상자...])  ← 오버레이 JS가 보냄
+        self.lock = threading.Lock()
+        self.ev = threading.Event()
+        self._proc = WNDPROC(lambda h, m, w, l: user32.DefWindowProcW(h, m, w, l))
+        self.shown = False
+        self._drawn = None
+        self._zt = 0.0
+        self._err = 0
+
+    def set(self, w, h, boxes):
+        with self.lock:
+            self.want = (float(w or 1), float(h or 1), boxes or [])
+        self.ev.set()
+
+    def poke(self):
+        self.ev.set()
+
+    def run(self):
+        try:
+            hinst = kernel32.GetModuleHandleW(None)
+            wc = WNDCLASSW()
+            wc.lpfnWndProc = self._proc
+            wc.hInstance = hinst
+            wc.lpszClassName = "CCO3BackWnd"
+            user32.RegisterClassW(ctypes.byref(wc))
+            ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | 0x8   # 0x8 = TOPMOST
+            self.hwnd = user32.CreateWindowExW(ex, "CCO3BackWnd", "ChzzkChatOverlay3-Back", 0x80000000,  # WS_POPUP
+                                               0, 0, 1, 1, None, None, hinst, None)
+            self.ok = bool(self.hwnd)
+            log(f"배경 창 hwnd={self.hwnd}")
+        except Exception as e:  # noqa
+            log(f"배경 창 만들기 오류: {e!r}")
+        if self.ok:
+            try:
+                self.app.on_backdrop_ready()
+            except Exception:  # noqa
+                pass
+        msg = wintypes.MSG()
+        while not self.app.quitting:
+            while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+            self.ev.wait(0.25)
+            self.ev.clear()
+            if not self.ok:
+                continue
+            try:
+                self._sync()
+            except Exception as e:  # noqa
+                self._err += 1
+                if self._err <= 5:
+                    log(f"배경 창 오류: {e!r}")
+
+    def _hide(self):
+        if self.shown:
+            user32.ShowWindow(self.hwnd, SW_HIDE)
+            self.shown = False
+        self._drawn = None
+
+    def _sync(self):
+        a = self.app
+        ov = a.hwnd
+        with self.lock:
+            want = self.want
+        if not (ov and user32.IsWindowVisible(ov) and a.mode != "edit" and want and want[2]
+                and a.cfg.get("chat_style", "basic") != "basic"):
+            return self._hide()
+        r = wintypes.RECT()
+        user32.GetWindowRect(ov, ctypes.byref(r))
+        w, h = r.right - r.left, r.bottom - r.top
+        if w <= 0 or h <= 0:
+            return self._hide()
+        key = (r.left, r.top, w, h, id(want))
+        if key != self._drawn:
+            self._draw(r.left, r.top, w, h, want)
+            self._drawn = key
+        now = time.monotonic()
+        if not self.shown:
+            user32.SetWindowPos(self.hwnd, ov, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | 0x40)  # SHOWWINDOW
+            self.shown = True
+            self._zt = now
+        elif now - self._zt > 0.5:
+            self._zt = now
+            if user32.GetWindow(ov, 2) != self.hwnd:   # 2 = GW_HWNDNEXT: 오버레이 바로 뒤에 있게
+                user32.SetWindowPos(self.hwnd, ov, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+
+    def _draw(self, x0, y0, W, H, want):
+        from System.Drawing import Bitmap, Graphics, Color, SolidBrush, RectangleF
+        from System.Drawing.Imaging import PixelFormat
+        from System.Drawing.Drawing2D import GraphicsPath, SmoothingMode
+        sx, sy = W / max(1.0, want[0]), H / max(1.0, want[1])
+        bmp = Bitmap(W, H, PixelFormat.Format32bppPArgb)
+        g = Graphics.FromImage(bmp)
+        g.SmoothingMode = SmoothingMode.AntiAlias
+        g.Clear(Color.FromArgb(0, 0, 0, 0))
+        for b in want[2]:
+            try:
+                x, y, w, h, r1, r2, r3, r4, ct, cb, R, G, B, A = [float(v) for v in b[:14]]
+            except (TypeError, ValueError):
+                continue
+            X, Y, Wd, Hd = x * sx, y * sy, w * sx, h * sy
+            if Wd < 1 or Hd < 1:
+                continue
+            p = GraphicsPath()
+
+            def arc(ax, ay, rr, start):
+                d = max(0.02, 2 * rr * sx)
+                p.AddArc(float(ax), float(ay), float(d), float(d), float(start), 90.0)
+                return d
+            d = max(0.02, 2 * r2 * sx)
+            arc(X, Y, r1, 180.0)
+            arc(X + Wd - d, Y, r2, 270.0)
+            d = max(0.02, 2 * r3 * sx)
+            arc(X + Wd - d, Y + Hd - d, r3, 0.0)
+            d = max(0.02, 2 * r4 * sx)
+            arc(X, Y + Hd - d, r4, 90.0)
+            p.CloseFigure()
+            g.SetClip(RectangleF(0.0, float(ct * sy), float(W), float(max(0.0, (cb - ct) * sy))))
+            br = SolidBrush(Color.FromArgb(max(0, min(255, int(A * 255 + 0.5))), int(R), int(G), int(B)))
+            g.FillPath(br, p)
+            br.Dispose()
+            p.Dispose()
+        g.Dispose()
+        hb = bmp.GetHbitmap(Color.FromArgb(0)).ToInt64()
+        bmp.Dispose()
+        sdc = user32.GetDC(None)
+        mdc = gdi32.CreateCompatibleDC(sdc)
+        old = gdi32.SelectObject(mdc, hb)
+        try:
+            bf = BLENDFUNCTION(0, 0, 255, 1)   # AC_SRC_OVER, 255, AC_SRC_ALPHA
+            user32.UpdateLayeredWindow(self.hwnd, sdc, ctypes.byref(wintypes.POINT(x0, y0)),
+                                       ctypes.byref(wintypes.SIZE(W, H)), mdc, ctypes.byref(wintypes.POINT(0, 0)),
+                                       0, ctypes.byref(bf), 2)   # ULW_ALPHA
+        finally:
+            gdi32.SelectObject(mdc, old)
+            gdi32.DeleteDC(mdc)
+            user32.ReleaseDC(None, sdc)
+            gdi32.DeleteObject(hb)
+
+
 # ---------------------------------------------------------------- 오버레이 화면 (자체 페이지)
 OVERLAY_HTML = r"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
 html,body{margin:0;height:100%;background:transparent;overflow:hidden;font-family:'Malgun Gothic','맑은 고딕',sans-serif}
@@ -995,6 +1185,31 @@ html.nobadge .b.cz,html.nobadge .b.yt{display:none}
 .nk{margin-right:.4em}.amt{color:#ffd54a;margin-right:.4em}
 .ln img{height:1.45em;vertical-align:middle;margin:0 1px}
 .ln.sys{color:#ddd;font-weight:normal;font-size:calc(12px * var(--fs))}
+.dt{display:none}
+/* 오래된 줄 서서히 사라지기: 불투명도 설정(--op)에서 0까지 1초 동안 */
+.ln.gone{opacity:0 !important;transition:opacity 1s ease}
+/* 채팅 모양 A/B/C. 상자 배경은 뒤에 있는 반투명 창(진짜 반투명)이 그림. 위치 조정 중이나 그 창이 없을 땐 여기서 그림(html.cssbg) */
+html.st-a .ln:not(.sys),html.st-b .ln:not(.sys),html.st-c .ln:not(.sys){align-self:flex-start;max-width:100%;box-sizing:border-box}
+html.st-a .ln:not(.sys){padding:calc(7px * var(--fs)) calc(12px * var(--fs));border-radius:10px;margin:0 0 8px}
+html.st-a .nk,html.st-c .nk{margin-right:.5em}
+html.st-a .ln[data-s=cz] .nk,html.st-c .ln[data-s=cz] .nk{color:#3BE0A0 !important}
+html.st-a .ln[data-s=yt] .nk,html.st-c .ln[data-s=yt] .nk{color:#FF7A72 !important}
+html.st-b .ln:not(.sys){display:flex;flex-direction:column;align-items:flex-start;margin:0 0 12px}
+html.st-b .ln:not(.sys) .hd{display:flex;align-items:center;gap:5px;font-size:calc(12px * var(--fs));color:#fff;text-shadow:0 1px 2px rgba(0,0,0,.9);margin:0 0 3px 2px}
+html.st-b .ln:not(.sys) .dt{display:inline-block;width:7px;height:7px;border-radius:50%;flex:none}
+html.st-b .ln[data-s=cz] .dt{background:#3BE0A0}html.st-b .ln[data-s=yt] .dt{background:#FF7A72}
+html.st-b .ln:not(.sys) .b{display:none}
+html.st-b .ln:not(.sys) .nk{color:#fff !important;margin:0}
+html.st-b .ln:not(.sys) .bd{display:block;box-sizing:border-box;max-width:100%;padding:calc(7px * var(--fs)) calc(12px * var(--fs));border-radius:4px 14px 14px 14px;color:#16191c;text-shadow:none;font-weight:600}
+html.st-b .ln:not(.sys) .bd .amt{color:#b8860b}
+html.st-b.lowbg .ln:not(.sys) .bd{color:#fff;font-weight:bold;text-shadow:-1px -1px 0 #000,1px -1px 0 #000,-1px 1px 0 #000,1px 1px 0 #000,0 0 4px #000}
+html.st-b.lowbg .ln:not(.sys) .bd .amt{color:#ffd54a}
+html.st-c .ln:not(.sys){padding:calc(5px * var(--fs)) calc(14px * var(--fs));border-radius:999px;border:1.5px solid;margin:0 0 6px}
+html.st-c .ln.wr:not(.sys){border-radius:16px}
+html.st-c .ln[data-s=cz]{border-color:#3BE0A0}html.st-c .ln[data-s=yt]{border-color:#FF7A72}
+html.cssbg.st-a .ln:not(.sys){background:rgba(12,14,18,calc(.74 * var(--bgo)))}
+html.cssbg.st-b .ln:not(.sys) .bd{background:rgba(248,249,250,calc(.92 * var(--bgo)))}
+html.cssbg.st-c .ln:not(.sys){background:rgba(12,14,18,calc(.62 * var(--bgo)))}
 #inbox{display:none;position:absolute;left:4px;right:4px;bottom:4px;background:rgba(0,0,0,.82);border-radius:8px;padding:6px 8px 4px;border:2px solid #00c896}
 #inbox.yt{border-color:#ff2b2b}
 #tgt{font:bold 12px 'Malgun Gothic',sans-serif;color:#00e0a8;margin-bottom:3px}#inbox.yt #tgt{color:#ff6b6b}
@@ -1026,13 +1241,17 @@ H.classList.add('v-mix');
 const api=()=>window.pywebview&&window.pywebview.api;
 function hue(s){let h=0;for(const ch of s)h=(h*31+ch.charCodeAt(0))>>>0;return 'hsl('+(h%360)+',75%,72%)';}
 function line(m){
-  const d=document.createElement('div'); d.className='ln'+(m.s==='sys'?' sys':''); d.dataset.s=m.s; if(m.k) d.dataset.k=m.k;
-  const b=document.createElement('span'); b.className='b '+m.s; b.textContent=m.s==='cz'?'치지직':m.s==='yt'?'유튜브':'알림'; d.appendChild(b);
-  if(m.n){const n=document.createElement('span'); n.className='nk'; n.textContent=m.n; n.style.color=m.c||hue(m.n); d.appendChild(n);}
-  if(m.a){const a=document.createElement('span'); a.className='amt'; a.textContent=m.a; d.appendChild(a);}
+  const d=document.createElement('div'); d.className='ln'+(m.s==='sys'?' sys':''); d.dataset.s=m.s; if(m.k) d.dataset.k=m.k; d.dataset.t=Date.now();
+  // .hd = [점][배지][닉네임], .bd = [후원 금액][글]  (기본 모양에선 그냥 한 줄로 이어짐, B 모양에선 닉네임 줄 + 말풍선)
+  const hd=document.createElement('span'); hd.className='hd'; d.appendChild(hd);
+  const bd=document.createElement('span'); bd.className='bd'; d.appendChild(bd);
+  const dt=document.createElement('span'); dt.className='dt'; hd.appendChild(dt);
+  const b=document.createElement('span'); b.className='b '+m.s; b.textContent=m.s==='cz'?'치지직':m.s==='yt'?'유튜브':'알림'; hd.appendChild(b);
+  if(m.n){const n=document.createElement('span'); n.className='nk'; n.textContent=m.n; n.style.color=m.c||hue(m.n); hd.appendChild(n);}
+  if(m.a){const a=document.createElement('span'); a.className='amt'; a.textContent=m.a; bd.appendChild(a);}
   for(const p of (m.p||[])){
-    if(typeof p==='string') d.appendChild(document.createTextNode(p));
-    else if(p&&p.i&&/^https:\/\//.test(p.i)){const im=document.createElement('img'); im.src=p.i; im.alt=p.a||''; im.referrerPolicy='no-referrer'; d.appendChild(im);}
+    if(typeof p==='string') bd.appendChild(document.createTextNode(p));
+    else if(p&&p.i&&/^https:\/\//.test(p.i)){const im=document.createElement('img'); im.src=p.i; im.alt=p.a||''; im.referrerPolicy='no-referrer'; bd.appendChild(im);}
   }
   return d;
 }
@@ -1041,7 +1260,7 @@ ov.add=function(arr,fresh){ const now=Date.now();
   for(const m of arr){ if(m.s==='cz'||m.s==='yt'){ ov.lastAt[m.s]=now; pane[m.s].appendChild(line(m)); } list.appendChild(line(m)); }
   ov.trim(); if(fresh&&arr.length) ov.ahArm(); };
 // 유튜브가 내 채팅을 임시 줄 → 확정 줄로 바꿀 때: 새 줄을 더하지 않고 그 자리에서 바꿈
-ov.rep=function(oldk,m){ let n=0; for(const e of [...document.querySelectorAll('.ln[data-k]')]) if(e.dataset.k===oldk){ e.replaceWith(line(m)); n++; } return n; };
+ov.rep=function(oldk,m){ let n=0; for(const e of [...document.querySelectorAll('.ln[data-k]')]) if(e.dataset.k===oldk){ const nl=line(m); nl.dataset.t=e.dataset.t; e.replaceWith(nl); n++; } return n; };
 // 자동 숨김: 새 채팅이 ah.sec초 동안 없으면 글자를 서서히 숨김 (입력/조정 중엔 안 숨김)
 ov.ah={on:false,sec:15,t:null};
 ov.ahArm=function(){ clearTimeout(ov.ah.t); ov.ah.t=null; H.classList.remove('idle');
@@ -1067,7 +1286,46 @@ ov.dump=function(){ const t=el=>[...el.children].map(c=>(c.dataset.k||'-')+' | '
 ov.cfg=function(c){ const on=!!c.auto_hide, sec=Math.max(5,Math.min(600,+c.auto_hide_sec||15));
   if(on!==ov.ah.on||sec!==ov.ah.sec){ ov.ah.on=on; ov.ah.sec=sec; ov.ahArm(); }
   ov.fair=c.fair_share!==false; ov.setView(c.view_mode||'mix');
-  ov.max=c.max_lines||15; H.style.setProperty('--op',c.opacity/100); H.style.setProperty('--fs',c.font_scale/100); H.classList.toggle('nobadge',!c.show_badge); ov.trim(); };
+  ov.max=c.max_lines||15; H.style.setProperty('--op',c.opacity/100); H.style.setProperty('--fs',c.font_scale/100); H.classList.toggle('nobadge',!c.show_badge);
+  // 채팅 모양 + 배경 불투명도 (상자 배경 = 기본 알파 × 배경 불투명도 × 불투명도(--op) × 사라지는 정도)
+  const st=/^(basic|a|b|c)$/.test(c.chat_style)?c.chat_style:'basic'; ov.style=st; ov.bgo=Math.max(0,Math.min(100,+c.bg_opacity))/100;
+  if(isNaN(ov.bgo)) ov.bgo=1;
+  for(const x of ['basic','a','b','c']) H.classList.toggle('st-'+x,x===st);
+  H.style.setProperty('--bgo',ov.bgo); H.classList.toggle('lowbg',BD_BASE.b[3]*ov.bgo<0.5);
+  if('bd' in c) ov.bdOK=!!c.bd; ov.cssbgSync();
+  const fo=!!c.fade_old, fs=Math.max(5,Math.min(120,+c.fade_sec||20));
+  if(fo!==ov.fd.on||fs!==ov.fd.sec){ ov.fd.on=fo; ov.fd.sec=fs; ov.ahArm(); }
+  ov.trim(); ov.fadeTick(); ov.bdSig=null; ov.bdTick(); };
+// ---- 오래된 줄 서서히 사라지기: 줄마다 만든 시각(data-t) 기준. 보기 모드에서만 (입력창/위치 조정 중엔 모두 보임)
+ov.fd={on:false,sec:20};
+function shownPanes(){ return [list,pane.cz,pane.yt].filter(p=>getComputedStyle(p).display!=='none'); }
+ov.fadeTick=function(){ const now=Date.now(), act=ov.fd.on && ov.mode==='view', lim=ov.fd.sec*1000;
+  for(const e of document.querySelectorAll('.ln')){ const g=act && now-(+e.dataset.t||now)>lim; if(g!==e.classList.contains('gone')) e.classList.toggle('gone',g); }
+  // 자동 숨김도 켜져 있으면: 보이는 줄이 모두 사라졌을 때 창(글자 전체)도 숨김. 새 채팅이 오면 ahArm()으로 다시 보임
+  if(act && ov.ah.on && !H.classList.contains('idle')){ let n=0, g=0;
+    for(const p of shownPanes()) for(const e of p.children){ n++; if(e.classList.contains('gone')) g++; }
+    if(n && n===g) H.classList.add('idle'); } };
+setInterval(()=>ov.fadeTick(),500);
+// ---- 상자/말풍선 배경: 오버레이 창은 색 키 투명이라 반투명을 못 그림 → 뒤에 붙은 반투명 창에 상자 위치/알파를 넘겨서 그리게 함
+const BD_BASE={a:[12,14,18,.74], b:[248,249,250,.92], c:[12,14,18,.62]};
+ov.style='basic'; ov.bgo=1; ov.bdOK=false; ov.bdSig=null;
+ov.cssbgSync=function(){ H.classList.toggle('cssbg', ov.mode==='edit' || !ov.bdOK); };
+function opChain(e){ let p=1; for(let x=e;x&&x!==document.documentElement;x=x.parentElement) p*=+getComputedStyle(x).opacity; return p; }
+function px(v){ return parseFloat(v)||0; }
+ov.bdTick=function(){ const out=[], st=ov.style, base=BD_BASE[st];
+  if(base && st==='c'){ const lh=14*(+getComputedStyle(H).getPropertyValue('--fs')||1)*1.35;
+    for(const e of document.querySelectorAll('.ln:not(.sys)')) if(e.offsetHeight) e.classList.toggle('wr', e.offsetHeight>lh*1.8+12); }
+  if(base && ov.bdOK && ov.mode!=='edit' && ov.bgo>0){
+    for(const p of shownPanes()){ const pr=p.getBoundingClientRect();
+      for(const e of p.children){ if(e.classList.contains('sys')) continue;
+        const bx=st==='b'?e.querySelector('.bd'):e; if(!bx) continue; const r=bx.getBoundingClientRect();
+        if(!r.width||!r.height||r.bottom<=pr.top||r.top>=pr.bottom) continue;
+        const a=base[3]*ov.bgo*opChain(e); if(a<0.004) continue;
+        const cs=getComputedStyle(bx), m=Math.min(r.width,r.height)/2, rad=[cs.borderTopLeftRadius,cs.borderTopRightRadius,cs.borderBottomRightRadius,cs.borderBottomLeftRadius].map(v=>Math.min(px(v),m));
+        out.push([r.left,r.top,r.width,r.height].concat(rad,[pr.top,pr.bottom],base.slice(0,3),[a]).map(v=>Math.round(v*100)/100)); } } }
+  const sig=JSON.stringify(out)+innerWidth+'x'+innerHeight;
+  if(sig!==ov.bdSig){ ov.bdSig=sig; try{ api().bd(innerWidth,innerHeight,out); }catch(e){ ov.bdSig=null; } } };
+setInterval(()=>ov.bdTick(),90);
 ov.setMode=function(m,t){
   ov.mode=m; if(t) ov.target=t;
   H.classList.toggle('chat',m==='chat'); H.classList.toggle('edit',m==='edit');
@@ -1076,6 +1334,7 @@ ov.setMode=function(m,t){
   else { inp.blur(); }
   if(m==='edit' && !list.children.length && !pane.cz.children.length && !pane.yt.children.length){ ov.sys('(위치 조정용 예시 줄)'); }
   ov.ahArm();   // 입력/조정 중엔 타이머 멈춤, 보기 모드로 돌아오면 다시 시작
+  ov.cssbgSync(); ov.fadeTick(); ov.bdTick();
 };
 document.getElementById('grip').addEventListener('mousedown',e=>{ if(e.button!==0)return; e.preventDefault(); api().native_resize(); });
 inp.addEventListener('keydown',e=>{
@@ -1109,6 +1368,10 @@ class OverlayApi:
 
     def native_resize(self):
         self._app.native_resize()
+
+    def bd(self, w, h, boxes):
+        if self._app.backdrop:
+            self._app.backdrop.set(w, h, boxes)
 
     def log(self, msg):
         log("[overlay] " + str(msg)[:300])
@@ -1236,12 +1499,17 @@ class SettingsApi:
             return self._app.set_view(str(value))
         if key in ("opacity", "max_lines", "font_scale"):
             self._app.cfg[key] = int(value)
-        elif key == "auto_hide_sec":
+        elif key in ("auto_hide_sec", "fade_sec", "bg_opacity"):
+            lo, hi = {"auto_hide_sec": (5, 600), "fade_sec": (5, 120), "bg_opacity": (0, 100)}[key]
             try:
-                self._app.cfg[key] = max(5, min(600, int(float(value))))
+                self._app.cfg[key] = max(lo, min(hi, int(float(value))))
             except (TypeError, ValueError):
                 return self._app.cfg[key]
-        elif key in ("show_badge", "edge_ua_login", "auto_hide", "fair_share"):
+        elif key == "chat_style":
+            if value not in CHAT_STYLES:
+                return self._app.cfg[key]
+            self._app.cfg[key] = value
+        elif key in ("show_badge", "edge_ua_login", "auto_hide", "fair_share", "fade_old"):
             self._app.cfg[key] = bool(value)
         elif key in ("preset_hotkeys", "preset_hk_mod"):
             if key == "preset_hotkeys":
@@ -1313,6 +1581,7 @@ class App:
         self.cookie_lock = threading.Lock()
         self._nv_saved = None
         self.tray = Tray(self)
+        self.backdrop = Backdrop(self)
         self.src_shown = {"cz": False, "yt": False}
         self.src_hwnd = {}
         self.sending = threading.Lock()
@@ -1419,6 +1688,7 @@ class App:
         threading.Thread(target=self._update_loop, daemon=True).start()
         threading.Thread(target=self._emit_loop, daemon=True).start()
         self.tray.start()
+        self.backdrop.start()
         self.refresh_names_async()
         if not self.cfg.get("recent"):
             self.record_recent_async()
@@ -1577,9 +1847,14 @@ class App:
             if b and tuple(b) != (x, y, w, h):
                 self._ui(lambda f: f.SetBounds(x, y, w, h))
 
+    def on_backdrop_ready(self):
+        if self.ov_ready:
+            self.push_cfg()
+
     def push_cfg(self):
         c = {k: self.cfg[k] for k in ("opacity", "max_lines", "font_scale", "show_badge", "auto_hide", "auto_hide_sec",
-                                      "view_mode", "fair_share")}
+                                      "view_mode", "fair_share", "chat_style", "bg_opacity", "fade_old", "fade_sec")}
+        c["bd"] = bool(self.backdrop and self.backdrop.ok)
         self._ov_js("ov.cfg(" + json.dumps(c) + ")")
 
     def _apply_style(self):
@@ -2058,6 +2333,11 @@ class App:
                 self.cfg[key] = True
                 save_config(self.cfg)
         elif self.cfg.get(key):
+            # 치지직: 한 번은 마지막으로 확인된 로그인 쿠키(백업)로 되살려 보고, 그래도 안 되면 '풀림' 알림
+            if p == "cz" and not getattr(self, "_nv_tried", False):
+                self._nv_tried = True
+                threading.Thread(target=self._nv_restore, daemon=True).start()
+                return
             self.cfg[key] = False
             save_config(self.cfg)
             log(f"{p}: 로그인 풀림")
@@ -2382,6 +2662,7 @@ class App:
                 self.exit_chat()
             self.visible = not self.visible
             user32.ShowWindow(self.hwnd, SW_SHOWNA if self.visible else SW_HIDE)
+            self.backdrop.poke()
             if self.visible:
                 self._apply_style()
                 self._ov_js("ov.ahArm()")   # 다시 보이면 바로 보여 주고 자동 숨김 타이머 재시작
@@ -2441,6 +2722,7 @@ class App:
                     self.toggle_visible()
             prev = self.mode
             self.mode = mode
+            self.backdrop.poke()
             if (mode == "edit") != (prev == "edit"):
                 self._set_keyed(mode != "edit")
             self._apply_style()
@@ -2776,7 +3058,8 @@ class App:
                     log(f"네이버 로그인 쿠키 유지로 바꿈: {conv}")
                 slim = sorted(({k: c.get(k) for k in ("name", "value", "domain", "path", "secure", "httpOnly", "sameSite")}
                                for c in nid), key=lambda c: (c["name"], c["domain"]))
-                if slim != self._nv_saved:
+                # 백업은 '로그인 확인됨' 상태일 때만 갱신 (강제 종료 뒤 남은 낡은 쿠키로 좋은 백업을 덮어쓰지 않게)
+                if slim != self._nv_saved and self.acct.get("cz") is True:
                     save_secret(self.NV_BACKUP, slim)
                     self._nv_saved = slim
                 return "ok"
@@ -2792,6 +3075,32 @@ class App:
                         self._navigate("cz", self.src_url["cz"])
                     return "restored"
             return "none"
+
+    def _nv_restore(self):
+        try:
+            self.cookie_ready.wait(70)
+            with self.cookie_lock:
+                bk = load_secret(self.NV_BACKUP)
+                if not (isinstance(bk, list) and any(isinstance(c, dict) and c.get("name") == "NID_AUT" for c in bk)):
+                    log("네이버 로그인 백업 없음")
+                    ok = False
+                else:
+                    win = self.hp["cz"]
+                    exp = time.time() + 30 * 86400
+                    for c in bk:
+                        if isinstance(c, dict) and c.get("name") in self.NID_KEEP:
+                            self._set_cookie(win, c, exp)
+                    log("네이버 로그인 쿠키 복원함 (로그인 풀림 감지 → 백업에서)")
+                    ok = True
+            if ok:
+                if self.src_url["cz"]:
+                    self._navigate("cz", self.src_url["cz"])
+                time.sleep(3)
+                self.live_force.set()     # 다시 확인. 그래도 풀려 있으면 그때 알림
+            else:
+                self.set_acct("cz", False)
+        except Exception as e:  # noqa
+            log(f"로그인 복원 오류: {e!r}")
 
     def logout(self, p):
         if p not in ("cz", "yt"):
@@ -3116,6 +3425,13 @@ input[type=range]{accent-color:var(--cz);width:100%;margin:0}
 .seg i{display:flex;gap:2px;width:30px;height:18px}
 .seg i b{flex:1;border-radius:2px}
 .seg i.col{flex-direction:column}
+.seg.st4{grid-template-columns:repeat(4,1fr)}
+.seg i.pv{flex-direction:column;align-items:flex-start;gap:3px;width:44px;height:20px}
+.seg i.pv u{display:block;height:8px;border-radius:2px}
+.seg i.pv u.l1{width:40px;height:3px;margin-top:3px;background:#cfd3da}.seg i.pv u.l2{width:28px;height:3px;margin-top:3px;background:#cfd3da}
+.seg i.pv u.ba{width:40px;background:#0c0e12;border:1px solid #3a404a}.seg i.pv u.ba.s{width:26px}
+.seg i.pv u.bb{width:38px;background:#f2f3f5;border-radius:1px 5px 5px 5px}.seg i.pv u.bb.s{width:24px}
+.seg i.pv u.bc{width:40px;background:#0c0e12;border:1px solid var(--cz);border-radius:9px}.seg i.pv u.bc.s{width:26px}.seg i.pv u.bc.yt{border-color:var(--yt)}
 .seg i b.cz{background:var(--cz)}.seg i b.yt{background:var(--yt)}.seg i b.mx{background:linear-gradient(180deg,var(--cz) 0 33%,var(--yt) 33% 50%,var(--cz) 50% 66%,var(--yt) 66%)}
 #bugmsg{word-break:break-all}
 .msg a{color:var(--ok);cursor:pointer;text-decoration:underline;margin-left:6px}
@@ -3199,13 +3515,26 @@ footer .new{color:var(--amber);font-weight:700}
   </div>
  </div>
  <div class="box"><div class="swrow"><span class="t"><b>혼합 보기에서 공평하게 나누기</b><span>한쪽 채팅이 몰려도, 최근 2분 안에 채팅이 있는 다른 쪽 줄을 최소 30%는 남겨요.</span></span><button class="sw" id="fair_share" aria-label="공평하게 나누기 켜기/끄기"></button></div></div>
- <div class="rng"><label for="opacity"><span>글자 불투명도</span><span id="v_opacity"></span></label><input type="range" min="20" max="100" id="opacity"></div>
+ <div class="fld"><span class="lbl">채팅 모양</span>
+  <div class="seg st4" id="stseg">
+   <button data-st="basic"><i class="pv"><u class="l1"></u><u class="l2"></u></i>기본</button>
+   <button data-st="a"><i class="pv"><u class="ba"></u><u class="ba s"></u></i>A 반투명 상자</button>
+   <button data-st="b"><i class="pv"><u class="bb"></u><u class="bb s"></u></i>B 꼬리 말풍선</button>
+   <button data-st="c"><i class="pv"><u class="bc"></u><u class="bc s yt"></u></i>C 캡슐 테두리</button>
+  </div>
+ </div>
+ <div class="rng"><label for="opacity"><span>불투명도 <span style="color:var(--mut)">(글자 · 상자 전체)</span></span><span id="v_opacity"></span></label><input type="range" min="20" max="100" id="opacity"></div>
+ <div class="rng" id="bgrow"><label for="bg_opacity"><span>상자 배경 불투명도 <span style="color:var(--mut)" id="bghint">(A·B·C 모양에서)</span></span><span id="v_bg_opacity"></span></label><input type="range" min="0" max="100" step="5" id="bg_opacity"></div>
  <div class="rng"><label for="font_scale"><span>글자 크기</span><span id="v_font_scale"></span></label><input type="range" min="60" max="200" step="5" id="font_scale"></div>
  <div class="rng"><label for="max_lines"><span>보여줄 채팅 줄 수</span><span id="v_max_lines"></span></label><input type="range" min="1" max="50" id="max_lines"></div>
  <label class="chk"><input type="checkbox" id="show_badge"> 줄 앞에 [치지직] / [유튜브] 표시</label>
  <div class="box">
   <div class="swrow"><span class="t"><b>채팅 없으면 자동 숨김</b><span>새 채팅이 오면 다시 나타나요. 입력·위치 조정 중엔 숨기지 않아요.</span></span><button class="sw" id="auto_hide" aria-label="자동 숨김 켜기/끄기"></button></div>
   <div class="row" id="ahrow" style="font-size:12px;color:var(--sub)"><label for="auto_hide_sec">숨기기까지</label><input class="inp num" type="number" id="auto_hide_sec" min="5" max="600"><span>초 (5~600)</span></div>
+ </div>
+ <div class="box">
+  <div class="swrow"><span class="t"><b>오래된 줄 서서히 사라지기</b><span>정한 시간이 지난 줄은 1초 동안 흐려지며 사라져요. 입력창을 열거나 위치를 조정할 땐 모두 다시 보여요.</span></span><button class="sw" id="fade_old" aria-label="오래된 줄 사라지기 켜기/끄기"></button></div>
+  <div class="row" id="fdrow" style="font-size:12px;color:var(--sub)"><label for="fade_sec">사라지기까지</label><input class="inp num" type="number" id="fade_sec" min="5" max="120"><span>초 (5~120)</span></div>
  </div>
  <div class="box">
   <div class="sec"><h2>위치 · 크기</h2><button class="btn sm" id="editbtn" onclick="toggleEdit()">위치·크기 조정 시작</button></div>
@@ -3252,7 +3581,10 @@ function render(){ const c=state.cfg;
  const errs=Object.keys(state.errors||{}).map(Number);
  HK.forEach((k,i)=>{ const e=$('k_'+k); e.textContent=c[k]; e.classList.remove('cap'); e.classList.toggle('bad',errs.includes(i+1)); });
  $('kmsg').className='msg err'; $('kmsg').textContent = errs.length ? '다른 프로그램(또는 v2)이 쓰고 있어요: '+errs.map(i=>c[HK[i-1]]).join(', ') : '';
- for(const k of ['opacity','max_lines','font_scale']){ $(k).value=c[k]; showVal(k); }
+ for(const k of ['opacity','max_lines','font_scale','bg_opacity']){ $(k).value=c[k]; showVal(k); }
+ const st=c.chat_style||'basic'; document.querySelectorAll('#stseg button').forEach(b=>b.classList.toggle('on',b.dataset.st===st));
+ $('bgrow').style.opacity=st==='basic'?.45:1; $('bghint').textContent=st==='basic'?'(A·B·C 모양에서 쓰여요)':'(0%면 배경 없음)';
+ $('fade_old').classList.toggle('on',!!c.fade_old); $('fdrow').style.opacity=c.fade_old?1:.45; $('fade_sec').value=c.fade_sec;
  for(const k of ['show_badge','edge_ua_login']) $(k).checked=!!c[k];
  document.querySelectorAll('#vseg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(c.view_mode||'mix')));
  $('vhk').textContent='· '+c.view_hotkey+'로 바꾸기'; $('bughk').textContent=c.bug_hotkey;
@@ -3360,7 +3692,10 @@ $('preset_hotkeys').onclick=async ()=>{ await api().set_value('preset_hotkeys', 
 $('preset_hk_mod').addEventListener('change', async e=>{ await api().set_value('preset_hk_mod', e.target.value); state=await api().get_state(); render(); });
 // ---- 보기
 function showVal(k){ const v=$(k).value; $('v_'+k).textContent = k==='max_lines' ? v+'줄' : v+'%'; }
-for(const k of ['opacity','max_lines','font_scale']) $(k).addEventListener('input', e=>{ showVal(k); api().set_value(k, e.target.value); state.cfg[k]=+e.target.value; });
+for(const k of ['opacity','max_lines','font_scale','bg_opacity']) $(k).addEventListener('input', e=>{ showVal(k); api().set_value(k, e.target.value); state.cfg[k]=+e.target.value; });
+document.querySelectorAll('#stseg button').forEach(b=>b.onclick=async ()=>{ const v=await api().set_value('chat_style', b.dataset.st); if(v) state.cfg.chat_style=v; render(); });
+$('fade_old').onclick=async ()=>{ const v=!state.cfg.fade_old; await api().set_value('fade_old', v); state.cfg.fade_old=v; render(); };
+$('fade_sec').addEventListener('change', async e=>{ const v=await api().set_value('fade_sec', e.target.value); if(v!=null){ e.target.value=v; state.cfg.fade_sec=v; } });
 for(const k of ['show_badge','edge_ua_login']) $(k).addEventListener('change', e=>{ api().set_value(k, e.target.checked); state.cfg[k]=e.target.checked; });
 document.querySelectorAll('#vseg button').forEach(b=>b.onclick=async ()=>{ const v=await api().set_value('view_mode', b.dataset.v); state.cfg.view_mode=v; render(); });
 $('fair_share').onclick=async ()=>{ const v=!(state.cfg.fair_share!==false); await api().set_value('fair_share', v); state.cfg.fair_share=v; render(); };
@@ -3391,6 +3726,12 @@ BROWSER_ARGS = ("--disable-background-timer-throttling --disable-renderer-backgr
 
 def main():
     _sig(kernel32.CloseHandle, wintypes.BOOL, wintypes.HANDLE)
+    if "--quit" in sys.argv[1:]:     # 실행 중인 것을 정상 종료 (업데이트할 때 강제 종료 대신)
+        _sig(user32.FindWindowW, HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
+        h = user32.FindWindowW("CCO3TrayWnd", None)
+        if h:
+            user32.PostMessageW(h, WM_APP_QUIT, 0, 0)
+        return
     name = "Local\\" + APP_ID + ("-test" if os.environ.get("CCO3_DATA") else "")
     for _ in range(40):     # 스스로 다시 시작할 땐 이전 것이 꺼질 때까지 기다림
         h = kernel32.CreateMutexW(None, False, name)
