@@ -35,7 +35,7 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
-APP_VERSION = "3.7.0"
+APP_VERSION = "3.8.0"
 REPO = "tsoul1/chzzk-chat-overlay"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
@@ -95,6 +95,7 @@ DEFAULTS = {
     "cz_was_logged": False,  # 로그인돼 있었는지 (풀렸을 때 알려 주려고)
     "yt_was_logged": False,
     "tray_tip_shown": False,
+    "upd_noticed": "",       # 이 버전 새 버전 알림 풍선을 이미 띄움
     "rect": None,
     "visible": True,
 }
@@ -189,6 +190,11 @@ _get_long = _sig(user32.GetWindowLongPtrW, LONG_PTR, HWND, ctypes.c_int)
 _set_long = _sig(user32.SetWindowLongPtrW, LONG_PTR, HWND, ctypes.c_int, LONG_PTR)
 _sig(kernel32.GetCurrentThreadId, wintypes.DWORD)
 _sig(kernel32.CreateMutexW, wintypes.HANDLE, ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+_sig(kernel32.OpenProcess, wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+_sig(kernel32.WaitForSingleObject, wintypes.DWORD, wintypes.HANDLE, wintypes.DWORD)
+_sig(kernel32.CloseHandle, wintypes.BOOL, wintypes.HANDLE)
+_sig(user32.GetClassNameW, ctypes.c_int, HWND, wintypes.LPWSTR, ctypes.c_int)
+_sig(kernel32.QueryFullProcessImageNameW, wintypes.BOOL, wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
 
 WM_HOTKEY, WM_APP_REREGISTER = 0x0312, 0x8001
 GWL_EXSTYLE = -20
@@ -518,7 +524,13 @@ def current_version():
     return os.environ.get("CCO3_VERSION") or APP_VERSION    # 테스트용: 옛 버전인 척
 
 
+EXE_NAME = "ChzzkChatOverlay3.exe"
+ASSET_PREFIX = f"https://github.com/{REPO}/releases/download/"
+DL_HOSTS = ("github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
+
+
 def check_latest():
+    """(태그, 릴리즈 페이지, {exe 주소, sha256 주소})"""
     req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
                                  headers={"User-Agent": "ChzzkChatOverlay3-update-check",
                                           "Accept": "application/vnd.github+json"})
@@ -528,7 +540,239 @@ def check_latest():
     url = str(j.get("html_url") or RELEASES_URL)
     if not url.startswith("https://github.com/" + REPO):
         url = RELEASES_URL
+    assets = {}
+    for a in j.get("assets") or []:
+        u = str(a.get("browser_download_url") or "")
+        if not u.startswith(ASSET_PREFIX):      # 이 저장소 릴리즈 파일만
+            continue
+        if a.get("name") == EXE_NAME:
+            assets["exe"], assets["size"] = u, int(a.get("size") or 0)
+        elif a.get("name") == EXE_NAME + ".sha256":
+            assets["sha"] = u
+    check_latest.assets = assets
     return tag, url
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        u = urllib.parse.urlparse(newurl)
+        if u.scheme != "https" or u.hostname not in DL_HOSTS:
+            raise urllib.error.URLError(f"허용되지 않은 주소로 넘어감: {u.scheme}://{u.hostname}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def download(url, dest=None, progress=None, limit=300 * 1024 * 1024):
+    u = urllib.parse.urlparse(url)
+    if u.scheme != "https" or u.hostname not in DL_HOSTS or not url.startswith(ASSET_PREFIX):
+        raise ValueError("허용되지 않은 주소")
+    op = urllib.request.build_opener(_SafeRedirect)
+    req = urllib.request.Request(url, headers={"User-Agent": "ChzzkChatOverlay3-updater"})
+    with op.open(req, timeout=30) as r:
+        fu = urllib.parse.urlparse(r.geturl())
+        if fu.scheme != "https" or fu.hostname not in DL_HOSTS:
+            raise ValueError("허용되지 않은 주소")
+        total = int(r.headers.get("Content-Length") or 0)
+        if total > limit:
+            raise ValueError("파일이 너무 커요")
+        got, chunks = 0, []
+        f = open(dest, "wb") if dest else None
+        try:
+            while True:
+                b = r.read(256 * 1024)
+                if not b:
+                    break
+                got += len(b)
+                if got > limit:
+                    raise ValueError("파일이 너무 커요")
+                if f:
+                    f.write(b)
+                else:
+                    chunks.append(b)
+                if progress:
+                    progress(got, total)
+        finally:
+            if f:
+                f.close()
+        return got if dest else b"".join(chunks)
+
+
+def sha256_file(p):
+    import hashlib
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def ulog(msg):
+    """업데이트 기록: 데이터 폴더(%APPDATA%/ChzzkChatOverlay3)의 update.log"""
+    try:
+        with open(os.path.join(data_dir(), "update.log"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + f"[{os.getpid()}] " + msg + "\n")
+    except OSError:
+        pass
+    log("[업데이트] " + msg)
+
+
+# ---------------------------------------------------------------- 업데이트 도우미 (새 exe가 --apply-update 로 실행됨)
+_EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, HWND, wintypes.LPARAM)
+_sig(user32.EnumWindows, wintypes.BOOL, _EnumWindowsProc, wintypes.LPARAM)
+
+
+def _proc_path(pid):
+    h = kernel32.OpenProcess(0x1000, False, pid)      # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        b = ctypes.create_unicode_buffer(1024)
+        n = wintypes.DWORD(1024)
+        return b.value if kernel32.QueryFullProcessImageNameW(h, 0, b, ctypes.byref(n)) else ""
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def tray_windows(pid=None, path=None):
+    """이 프로그램 트레이 창들 (pid / exe 경로로 골라냄 — 다른 곳에서 실행 중인 것은 건드리지 않게)"""
+    out = []
+    buf = ctypes.create_unicode_buffer(64)
+
+    def cb(h, _):
+        user32.GetClassNameW(h, buf, 64)
+        if buf.value == "CCO3TrayWnd":
+            p = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(h, ctypes.byref(p))
+            if (pid is None or p.value == pid) and (path is None or os.path.normcase(_proc_path(p.value)) == os.path.normcase(path)):
+                out.append(h)
+        return True
+    user32.EnumWindows(_EnumWindowsProc(cb), 0)
+    return out
+
+
+def ask_quit(pid):
+    hs = tray_windows(pid)
+    for h in hs:
+        user32.PostMessageW(h, WM_APP_QUIT, 0, 0)
+    return bool(hs)
+
+
+def wait_pid(pid, sec):
+    h = kernel32.OpenProcess(0x00100000, False, pid)     # SYNCHRONIZE
+    if not h:
+        return True     # 이미 없음
+    try:
+        return kernel32.WaitForSingleObject(h, int(sec * 1000)) == 0
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def _start(exe, env_add):
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1", **env_add)
+    for k in ("CCO3_RESTARTED", "CCO3_VERSION"):
+        env.pop(k, None)
+    return subprocess.Popen([exe], env=env, close_fds=True, cwd=os.path.dirname(exe),
+                            creationflags=0x00000008 | 0x00000200)
+
+
+def _health_ok(token, sec):
+    p = os.path.join(data_dir(), "update_health.json")
+    end = time.monotonic() + sec
+    while time.monotonic() < end:
+        try:
+            with open(p, encoding="utf-8") as f:
+                if json.load(f).get("token") == token:
+                    return True
+        except (OSError, ValueError):
+            pass
+        time.sleep(1)
+    return False
+
+
+def apply_update(target, pid, token, new_ver):
+    """1) 실행 중인 것을 정상 종료(--quit과 같음) 2) 기존 exe를 .prev.exe로 백업 3) 새 exe로 바꿔서 실행
+    4) 45초 안에 정상 신호가 없으면 새 것을 끄고 백업으로 되돌려 다시 실행."""
+    me = sys.executable
+    prev = target[:-4] + ".prev.exe"
+    ulog(f"도우미 시작: {me} -> {target} (pid {pid}, v{new_ver})")
+    try:
+        if not target.lower().endswith(".exe") or not os.path.isfile(target):
+            ulog("대상 exe가 없음 → 중단")
+            return 2
+        time.sleep(1.0)
+        # 그 pid + 같은 exe로 실행 중인 것(스스로 다시 시작해서 pid가 바뀐 경우 포함)을 모두 정상 종료
+        end = time.monotonic() + 90
+        asked = set()
+        for rnd in range(2):            # 두 번째: 막 다시 켜지던 것이 있으면 그것도
+            while True:
+                hs = tray_windows(pid) + tray_windows(path=target)
+                for h in hs:
+                    if h not in asked:
+                        asked.add(h)
+                        user32.PostMessageW(h, WM_APP_QUIT, 0, 0)
+                if not hs and wait_pid(pid, 0.5):
+                    break
+                if time.monotonic() > end:
+                    ulog("90초 안에 꺼지지 않음 → 업데이트 중단 (강제 종료 안 함)")
+                    return 3
+                time.sleep(0.5)
+            if rnd == 0:
+                time.sleep(4)
+        ulog(f"실행 중이던 것 정상 종료됨 (종료 요청 {len(asked)}번)")
+        time.sleep(2.5)       # 내장 브라우저 하위 프로세스가 정리될 시간
+        for i in range(20):
+            try:
+                if os.path.exists(prev):
+                    os.remove(prev)
+                os.replace(target, prev)
+                break
+            except OSError as e:
+                if i == 19:
+                    ulog(f"기존 exe 백업 실패 {e!r} → 기존 것 다시 실행")
+                    _start(target, {})
+                    return 4
+                time.sleep(1)
+        try:
+            shutil.copy2(me, target)
+        except OSError as e:
+            ulog(f"새 exe 복사 실패 {e!r} → 되돌림")
+            os.replace(prev, target)
+            _start(target, {})
+            return 5
+        if sha256_file(me) != sha256_file(target):
+            ulog("복사한 파일이 다름 → 되돌림")
+            os.replace(prev, target)
+            _start(target, {})
+            return 6
+        ulog(f"바꿈 (백업: {os.path.basename(prev)}) → 새 버전 실행")
+        p = _start(target, {"CCO3_UPDATE_TOKEN": token, "CCO3_UPDATED_TO": new_ver})
+        if _health_ok(token, 60):
+            ulog(f"새 버전 v{new_ver} 정상 실행 확인 → 끝")
+            return 0
+        ulog("새 버전이 60초 안에 정상 신호를 안 보냄 → 되돌림")
+        for w in tray_windows(path=target):       # 바꾼 exe로 실행된 것만 끔
+            user32.PostMessageW(w, WM_APP_QUIT, 0, 0)
+        try:
+            p.wait(25)
+        except subprocess.TimeoutExpired:
+            ulog("새 버전이 안 꺼져서 강제 종료")
+            p.kill()
+            p.wait(10)
+        time.sleep(2.5)
+        for i in range(20):
+            try:
+                os.replace(prev, target)
+                break
+            except OSError as e:
+                if i == 19:
+                    ulog(f"되돌리기 실패 {e!r} — {prev} 를 {os.path.basename(target)} 로 직접 바꿔 주세요")
+                    return 7
+                time.sleep(1)
+        _start(target, {"CCO3_UPDATE_FAILED": new_ver})
+        ulog("이전 버전으로 되돌려 다시 실행함")
+        return 8
+    except Exception as e:  # noqa
+        ulog(f"도우미 오류 {e!r}")
+        return 9
 
 
 # ---------------------------------------------------------------- 트레이 아이콘 (Win32 Shell_NotifyIcon)
@@ -579,7 +823,7 @@ WM_TRAY, WM_CLOSE, WM_DESTROY, WM_NULL = 0x8002, 0x0010, 0x0002, 0x0000
 WM_APP_QUIT = 0x8003
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 0x1, 0x2, 0x4, 0x10
-TRAY_OPEN, TRAY_TOGGLE, TRAY_QUIT = 1, 2, 3
+TRAY_OPEN, TRAY_TOGGLE, TRAY_QUIT, TRAY_UPDATE = 1, 2, 3, 4
 
 
 def app_icon_path():
@@ -644,7 +888,11 @@ class Tray(threading.Thread):
         if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
             log("트레이 아이콘 추가 실패")
 
-    def balloon(self, title, text):
+    def balloon(self, title, text, kind=""):
+        self.balloon_kind = kind
+        return self._balloon(title, text)
+
+    def _balloon(self, title, text):
         if not self._nid:
             return
         nid = self._nid
@@ -666,6 +914,9 @@ class Tray(threading.Thread):
         m = user32.CreatePopupMenu()
         user32.AppendMenuW(m, 0, TRAY_OPEN, "설정 열기")
         user32.AppendMenuW(m, 0, TRAY_TOGGLE, "오버레이 숨기기" if self.app.visible else "오버레이 보이기")
+        u = self.app.update or {}
+        if u.get("state") == "new" and u.get("can"):
+            user32.AppendMenuW(m, 0, TRAY_UPDATE, f"지금 업데이트 (v{u.get('ver')})")
         user32.AppendMenuW(m, 0x800, 0, None)   # 구분선
         user32.AppendMenuW(m, 0, TRAY_QUIT, "종료")
         pt = wintypes.POINT()
@@ -678,7 +929,8 @@ class Tray(threading.Thread):
             self.command(int(cmd))
 
     def command(self, cmd):
-        fn = {TRAY_OPEN: self.app.show_settings, TRAY_TOGGLE: self.app.toggle_visible, TRAY_QUIT: self.app.quit}.get(cmd)
+        fn = {TRAY_OPEN: self.app.show_settings, TRAY_TOGGLE: self.app.toggle_visible, TRAY_QUIT: self.app.quit,
+              TRAY_UPDATE: self.app.start_update}.get(cmd)
         if fn:
             threading.Thread(target=fn, daemon=True).start()
 
@@ -687,6 +939,8 @@ class Tray(threading.Thread):
             if msg == WM_TRAY:
                 ev = lp & 0xFFFF
                 if ev in (0x0202, 0x0203):        # 왼쪽 클릭/더블클릭: 설정 열기
+                    self.command(TRAY_OPEN)
+                elif ev == 0x0405 and getattr(self, "balloon_kind", "") == "update":   # 알림 풍선 클릭: 설정 열기
                     self.command(TRAY_OPEN)
                 elif ev == 0x0405 and getattr(self.app, "last_bug", None):   # 알림 풍선 클릭: 버그 기록 폴더
                     threading.Thread(target=self.app.open_bug, daemon=True).start()
@@ -1962,6 +2216,9 @@ class SettingsApi:
         self._app.update_force.set()
         return True
 
+    def do_update(self):
+        return self._app.start_update()
+
     def open_release(self):
         url = (self._app.update or {}).get("url") or RELEASES_URL
         if url.startswith("https://github.com/" + REPO):
@@ -2301,7 +2558,13 @@ class App:
             self.record_recent_async()
         if os.environ.get("CCO3_DEBUG"):
             threading.Thread(target=self._debug_loop, daemon=True).start()
-        log("시작")
+        if os.environ.get("CCO3_UPDATE_TOKEN"):
+            threading.Thread(target=self._health_loop, daemon=True).start()
+        if os.environ.get("CCO3_UPDATE_FAILED"):
+            v = os.environ["CCO3_UPDATE_FAILED"]
+            threading.Thread(target=lambda: (time.sleep(6), self.notice(
+                f"⚠ v{v} 업데이트가 정상 실행되지 않아 이전 버전으로 되돌렸어요 (update.log)", ms=15000)), daemon=True).start()
+        log(f"시작 v{APP_VERSION}")
 
     def _debug_loop(self):
         """개발용: data 폴더의 cmd.txt 명령 실행 + 오버레이 내용 기록."""
@@ -2361,6 +2624,8 @@ class App:
                         self._ui(lambda f: f.Close(), self.settings)
                     elif cmd == "update":
                         self.update_force.set()
+                    elif cmd == "doupdate":
+                        log(f"[debug] doupdate -> {self.start_update()}")
                     elif cmd == "status":
                         log(f"[debug] status -> {json.dumps(self.status_snapshot(), ensure_ascii=False)}")
                     elif cmd == "cookies":
@@ -3057,7 +3322,8 @@ class App:
             d["input"] = self.cfg.get("chzzk_input" if p == "cz" else "youtube_input", "")
             d["acct"] = self.acct[p]
             src[p] = d
-        return {"src": src, "vis": self.visible, "upd": dict(self.update, cur=current_version()),
+        upd = {k: v for k, v in (self.update or {}).items() if k != "assets"}
+        return {"src": src, "vis": self.visible, "upd": dict(upd, cur=current_version()),
                 "hk": self.cfg["toggle_hotkey"], "obs": self.obs.state()}
 
     def refresh_names_async(self):
@@ -3842,21 +4108,116 @@ class App:
     def _update_loop(self):
         time.sleep(6)
         while not self.quitting:
-            self.update = {"state": "checking"}
+            if self.update.get("state") not in ("downloading", "applying"):
+                self.update = {"state": "checking"}
             try:
                 tag, url = check_latest()
+                assets = dict(getattr(check_latest, "assets", {}) or {})
                 cur = current_version()
-                if tag and ver_tuple(tag) > ver_tuple(cur):
-                    self.update = {"state": "new", "ver": tag.lstrip("vV"), "url": url}
-                    log(f"새 버전 있음: {tag} (지금 {cur})")
+                if self.update.get("state") in ("downloading", "applying"):
+                    pass
+                elif tag and ver_tuple(tag) > ver_tuple(cur):
+                    can = bool(assets.get("exe") and assets.get("sha") and getattr(sys, "frozen", False))
+                    self.update = {"state": "new", "ver": tag.lstrip("vV"), "url": url, "assets": assets, "can": can,
+                                   "why": "" if can else ("소스로 실행 중이라 자동 업데이트를 못 해요" if not getattr(sys, "frozen", False)
+                                                          else "이 릴리즈엔 자동 업데이트 파일이 없어요")}
+                    log(f"새 버전 있음: {tag} (지금 {cur}, 자동 업데이트 {'가능' if can else '불가'})")
+                    if self.cfg.get("upd_noticed") != tag:
+                        self.cfg["upd_noticed"] = tag
+                        save_config(self.cfg)
+                        self.tray.balloon("새 버전이 나왔어요", f"v{tag.lstrip('vV')} — " +
+                                          ("트레이 메뉴나 설정창 아래 [지금 업데이트]를 누르세요." if can else "설정창 아래에서 다운로드 페이지를 열 수 있어요."),
+                                          kind="update")
                 else:
                     self.update = {"state": "latest", "ver": tag.lstrip("vV")}
                     log(f"새 버전 확인: 최신 ({tag}, 지금 {cur})")
             except Exception as e:  # noqa
-                self.update = {"state": "error"}
+                if self.update.get("state") not in ("downloading", "applying"):
+                    self.update = {"state": "error"}
                 log(f"새 버전 확인 오류: {e!r}")
             self.update_force.wait(24 * 3600)
             self.update_force.clear()
+
+    def start_update(self):
+        """[지금 업데이트]: 새 exe + .sha256을 임시 폴더에 받고 SHA-256을 확인한 뒤, 새 exe를 도우미로 실행.
+        도우미가 이 프로그램을 정상 종료(--quit과 같음) → 백업 → 바꾸기 → 실행 → 정상인지 확인(아니면 되돌림)."""
+        u = self.update or {}
+        if u.get("state") == "downloading" or u.get("state") == "applying":
+            return {"ok": True, "msg": "이미 진행 중이에요"}
+        if u.get("state") != "new" or not u.get("can"):
+            return {"ok": False, "msg": u.get("why") or "받을 새 버전이 없어요"}
+        threading.Thread(target=self._do_update, args=(dict(u),), daemon=True).start()
+        return {"ok": True, "msg": "내려받는 중…"}
+
+    def _do_update(self, u):
+        ver, a = u["ver"], u["assets"]
+        back = dict(u)
+        try:
+            self.update = dict(back, state="downloading", pct=0)
+            tmp = os.path.join(os.environ.get("TEMP") or data_dir(), "ChzzkChatOverlay3-update", "v" + re.sub(r"[^0-9.]", "", ver))
+            os.makedirs(tmp, exist_ok=True)
+            exe = os.path.join(tmp, EXE_NAME)
+            ulog(f"v{ver} 내려받기 시작")
+            text = download(a["sha"], limit=4096).decode("utf-8", "replace")
+            m = re.search(r"\b([0-9a-fA-F]{64})\b", text)
+            if not m:
+                raise ValueError("SHA-256 파일을 읽지 못했어요")
+            want = m.group(1).lower()
+
+            def prog(got, total):
+                self.update = dict(back, state="downloading", pct=int(got * 100 / total) if total else 0)
+            download(a["exe"], exe, prog)
+            self.update = dict(back, state="downloading", pct=100, msg="확인 중")
+            got = sha256_file(exe)
+            if got != want:
+                ulog(f"SHA-256 다름 → 거절 (받은 {got[:16]}…, 기대 {want[:16]}…)")
+                try:
+                    os.remove(exe)
+                except OSError:
+                    pass
+                self.update = dict(back, state="new", err="받은 파일의 SHA-256이 릴리즈와 달라서 업데이트를 멈췄어요")
+                return
+            ulog(f"SHA-256 일치 ({got[:16]}…)")
+            target = os.path.abspath(sys.executable)
+            token = uuid_hex()
+            self.update = dict(back, state="applying")
+            self.notice(f"⟳ v{ver}로 업데이트해요 — 잠깐 꺼졌다가 다시 켜져요", warn=False, ms=8000)
+            time.sleep(1.5)
+            env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+            subprocess.Popen([exe, "--apply-update", target, str(os.getpid()), token, ver], env=env, close_fds=True,
+                             cwd=tmp, creationflags=0x00000008 | 0x00000200)
+            ulog(f"도우미 실행: {exe}")
+        except Exception as e:  # noqa
+            ulog(f"업데이트 실패: {e!r}")
+            self.update = dict(back, state="new", err=f"업데이트 실패: {str(e)[:120]}")
+
+    def _health_loop(self):
+        """업데이트 직후: 화면이 뜨고 내장 브라우저가 15초 이상 정상이면 도우미에게 '정상' 신호."""
+        token = os.environ.get("CCO3_UPDATE_TOKEN")
+        if os.environ.get("CCO3_TEST_NOHEALTH"):     # 테스트용: 되돌리기 확인
+            log("[테스트] 정상 신호 안 보냄")
+            return
+        end = time.monotonic() + 50
+        ok_since = None
+        while time.monotonic() < end and not self.quitting:
+            time.sleep(1)
+            alive = False
+            if self.ov_ready:
+                try:
+                    self._exec_js(self.hp["cz"], "1", timeout=4)
+                    alive = True
+                except Exception:  # noqa
+                    alive = False
+            ok_since = (ok_since or time.monotonic()) if alive else None
+            if ok_since and time.monotonic() - ok_since >= 15:
+                try:
+                    with open(os.path.join(data_dir(), "update_health.json"), "w", encoding="utf-8") as f:
+                        json.dump({"token": token, "ver": APP_VERSION, "pid": os.getpid(), "at": time.time()}, f)
+                    log(f"업데이트 후 정상 실행 확인 (v{APP_VERSION})")
+                    self.notice(f"✓ v{APP_VERSION}로 업데이트했어요", warn=False, ms=8000)
+                except OSError as e:
+                    log(f"정상 신호 쓰기 실패 {e!r}")
+                return
 
     def _live_loop(self):
         """2분마다(설정창이 열려 있을 때) + [새로고침]을 누르면 목록을 새로 불러옴."""
@@ -4532,8 +4893,14 @@ function renderSt(S){ stat=S;
  if(S.obs) renderObsSt(S.obs);
  $('tgl').textContent = (S.vis ? '오버레이 숨기기' : '오버레이 보이기')+' · '+S.hk;
  const u=S.upd||{}, ue=$('upd');
- if(u.state==='new'){ ue.innerHTML=''; ue.appendChild(el('span','new','새 버전 v'+u.ver+' 나왔어요 ')); const a=el('a',null,'다운로드 페이지 열기'); a.onclick=()=>api().open_release(); ue.appendChild(a); }
- else { ue.innerHTML=''; ue.textContent = u.state==='latest' ? '새 버전 확인: 최신 버전이에요' : u.state==='error' ? '새 버전 확인 실패 ' : '새 버전 확인 중…';
+ if(u.state==='new'){ const sig='new|'+u.ver+'|'+(u.err||'')+'|'+u.can; if(ue.dataset.sig!==sig){ ue.dataset.sig=sig; ue.innerHTML='';
+   ue.appendChild(el('span','new','새 버전 v'+u.ver+' 나왔어요 '));
+   if(u.can){ const b=el('button','btn sm pri','지금 업데이트'); b.style.height='26px'; b.onclick=async()=>{ b.disabled=true; const r=await api().do_update(); if(!r.ok){ b.disabled=false; ue.title=r.msg; } poll(); }; ue.appendChild(b); ue.appendChild(document.createTextNode(' ')); }
+   const a=el('a',null,'릴리즈 페이지'); a.onclick=()=>api().open_release(); ue.appendChild(a);
+   if(u.err){ const e=el('div','c-warn',u.err); e.style.marginTop='3px'; ue.appendChild(e); } } }
+ else if(u.state==='downloading'){ ue.dataset.sig=''; ue.textContent='v'+u.ver+' 내려받는 중… '+(u.msg||((u.pct||0)+'%')); }
+ else if(u.state==='applying'){ ue.dataset.sig=''; ue.textContent='v'+u.ver+'로 바꾸는 중… 잠깐 꺼졌다가 다시 켜져요'; }
+ else { ue.dataset.sig=''; ue.innerHTML=''; ue.textContent = u.state==='latest' ? '새 버전 확인: 최신 버전이에요' : u.state==='error' ? '새 버전 확인 실패 ' : '새 버전 확인 중…';
   if(u.state==='error'){ const a=el('a',null,'다시 확인'); a.onclick=()=>{ api().check_update(); ue.textContent='새 버전 확인 중…'; }; ue.appendChild(a); } }
 }
 async function poll(){ try{ renderSt(await api().get_status()); }catch(e){} }
@@ -4637,6 +5004,12 @@ BROWSER_ARGS = ("--disable-background-timer-throttling --disable-renderer-backgr
 
 def main():
     _sig(kernel32.CloseHandle, wintypes.BOOL, wintypes.HANDLE)
+    if len(sys.argv) >= 6 and sys.argv[1] == "--apply-update":     # 업데이트 도우미 (새 exe가 임시 폴더에서)
+        try:
+            pid = int(sys.argv[3])
+        except ValueError:
+            return
+        sys.exit(apply_update(os.path.abspath(sys.argv[2]), pid, sys.argv[4], sys.argv[5]))
     if "--quit" in sys.argv[1:]:     # 실행 중인 것을 정상 종료 (업데이트할 때 강제 종료 대신)
         _sig(user32.FindWindowW, HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
         h = user32.FindWindowW("CCO3TrayWnd", None)
@@ -4648,7 +5021,7 @@ def main():
         h = kernel32.CreateMutexW(None, False, name)
         if ctypes.get_last_error() != 183:
             break
-        if not os.environ.get("CCO3_RESTARTED"):
+        if not (os.environ.get("CCO3_RESTARTED") or os.environ.get("CCO3_UPDATE_TOKEN") or os.environ.get("CCO3_UPDATE_FAILED")):
             ctypes.windll.user32.MessageBoxW(None, "이미 실행 중이에요. (트레이 아이콘을 확인하세요)", APP_NAME, 0x40)
             return
         kernel32.CloseHandle(h)
