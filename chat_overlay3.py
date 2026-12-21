@@ -32,7 +32,7 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
-APP_VERSION = "3.5.0"
+APP_VERSION = "3.5.1"
 REPO = "tsoul1/chzzk-chat-overlay"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
@@ -57,6 +57,7 @@ DEFAULTS = {
     "chat_style": "basic",   # 채팅 모양: basic(줄) / a(반투명 상자) / b(꼬리 말풍선) / c(캡슐 테두리)
     "bg_opacity": 100,       # 상자·말풍선 배경 불투명도 (0이면 배경 없음)
     "fade_old": False,       # 오래된 줄 서서히 사라지기
+    "nick_color": "user",    # 닉네임 색: user(사람마다 다른 색 + 플랫폼 배지) / platform(예전처럼 플랫폼 색)
     "fade_sec": 20,
     "edge_ua_login": False,  # 구글 로그인이 막힐 때 Edge 표준 식별자로 로그인
     "presets": [],           # [{name, cz, yt, czn, ytn}] 즐겨찾기
@@ -75,6 +76,7 @@ HK_KEYS = {1: "toggle_hotkey", 2: "chat_cz_hotkey", 3: "chat_yt_hotkey", 4: "vie
 ID_TOGGLE, ID_CZ, ID_YT, ID_VIEW, ID_BUG = 1, 2, 3, 4, 5
 VIEW_MODES = ("mix", "tb", "lr", "cz", "yt")
 CHAT_STYLES = ("basic", "a", "b", "c")
+NICK_COLORS = ("user", "platform")
 VIEW_NAME = {"mix": "혼합", "tb": "위아래 분할", "lr": "좌우 분할", "cz": "치지직만", "yt": "유튜브만"}
 PLAT_NAME = {"cz": "치지직", "yt": "유튜브"}
 PRESET_HID = 10          # 단축키 ID 11..19 = 프리셋 1..9
@@ -274,6 +276,8 @@ def load_config():
     except (TypeError, ValueError):
         cfg["fade_sec"] = 20
     cfg["fade_old"] = bool(cfg.get("fade_old", False))
+    if cfg.get("nick_color") not in NICK_COLORS:
+        cfg["nick_color"] = "user"
     for k in ("cz_enabled", "yt_enabled", "cz_was_logged", "yt_was_logged", "tray_tip_shown"):
         cfg[k] = bool(cfg.get(k, DEFAULTS[k]))
     cfg["preset_hotkeys"] = bool(cfg.get("preset_hotkeys", True))
@@ -747,10 +751,10 @@ SOURCE_JS = r"""
     };
     S.meta = el => {
       const m = S.cm(el);
-      if (!m) return {id: '', t: 0};
+      if (!m) return {id: '', t: 0, u: ''};
       const t = +m.time || 0;
       const id = (m.user && t) ? m.user + '_' + t : String(m.key || '').replace(/_[0-9a-f-]{36}$/i, '');
-      return {id: id.slice(0, 120), t: t};
+      return {id: id.slice(0, 120), t: t, u: String(m.user || '').slice(0, 80)};
     };
     S.key = el => S.meta(el).id || null;
     S.extract = el => {
@@ -761,7 +765,7 @@ SOURCE_JS = r"""
       const p = parts(te);
       if (!p.length) return null;
       const mt = S.meta(el);
-      return {n: nk.textContent.trim(), c: ce ? ce.style.color : '', p: p, id: mt.id, t: mt.t};
+      return {n: nk.textContent.trim(), c: ce ? ce.style.color : '', p: p, id: mt.id, t: mt.t, u: mt.u};
     };
     // 로그인하면 입력창이 PRE(contenteditable)로 바뀜. 로그인 전엔 textarea(_not_login_)
     S.input = () => document.querySelector('pre[class*="_input_"], [class*="_input_"][contenteditable]:not([contenteditable="false"])')
@@ -786,7 +790,8 @@ SOURCE_JS = r"""
       const d = S.data(el) || {};
       const us = +d.timestampUsec || 0;
       return {n: ne.textContent.trim(), c: t === 'owner' ? '#ffd600' : t === 'moderator' ? '#5e84f1' : t === 'member' ? '#2ba640' : '', p: p, a: a,
-              id: String(d.id || el.id || '').slice(0, 120), t: us ? Math.floor(us / 1000) : 0};
+              id: String(d.id || el.id || '').slice(0, 120), t: us ? Math.floor(us / 1000) : 0,
+              u: String(d.authorExternalChannelId || '').slice(0, 80)};
     };
     S.input = () => document.querySelector('yt-live-chat-text-input-field-renderer #input[contenteditable]')
                  || document.querySelector('yt-live-chat-message-input-renderer #input[contenteditable]');
@@ -1180,7 +1185,11 @@ html.v-tb #wrap{flex-direction:column;gap:8px}html.v-lr #wrap{gap:12px}
 .ln{color:#fff;font-weight:bold;font-size:calc(14px * var(--fs));line-height:1.35;margin:1px 0;word-break:break-word;opacity:var(--op);
  text-shadow:-1px -1px 0 #000,1px -1px 0 #000,-1px 1px 0 #000,1px 1px 0 #000,0 0 4px #000}
 .b{display:inline-block;font-size:.68em;line-height:1.5;padding:0 .4em;margin-right:.35em;border-radius:.35em;vertical-align:.12em;text-shadow:none;letter-spacing:.02em}
-.b.cz{background:#00c896;color:#04150f}.b.yt{background:#ff2b2b;color:#fff}.b.sys{background:#555;color:#fff}
+.b.sys{background:#555;color:#fff}
+/* 플랫폼 배지: 닉네임 앞 18×18 둥근 네모 (치 / 유) */
+.b.cz,.b.yt{width:calc(18px * var(--fs));height:calc(18px * var(--fs));padding:0;font-size:calc(11px * var(--fs));line-height:calc(18px * var(--fs));
+ text-align:center;font-weight:bold;border-radius:calc(5px * var(--fs));vertical-align:calc(1px * var(--fs));letter-spacing:0;box-sizing:border-box;flex:none}
+.b.cz{background:#3BE0A0;color:#0b1f17}.b.yt{background:#E5413A;color:#fff}
 html.nobadge .b.cz,html.nobadge .b.yt{display:none}
 .nk{margin-right:.4em}.amt{color:#ffd54a;margin-right:.4em}
 .ln img{height:1.45em;vertical-align:middle;margin:0 1px}
@@ -1198,7 +1207,9 @@ html.st-b .ln:not(.sys){display:flex;flex-direction:column;align-items:flex-star
 html.st-b .ln:not(.sys) .hd{display:flex;align-items:center;gap:5px;font-size:calc(12px * var(--fs));color:#fff;text-shadow:0 1px 2px rgba(0,0,0,.9);margin:0 0 3px 2px}
 html.st-b .ln:not(.sys) .dt{display:inline-block;width:7px;height:7px;border-radius:50%;flex:none}
 html.st-b .ln[data-s=cz] .dt{background:#3BE0A0}html.st-b .ln[data-s=yt] .dt{background:#FF7A72}
-html.st-b .ln:not(.sys) .b{display:none}
+html.st-b.nobadge .ln:not(.sys) .dt{display:inline-block}
+html.st-b .ln:not(.sys) .dt{display:none}
+html.st-b .ln:not(.sys) .b{margin:0}
 html.st-b .ln:not(.sys) .nk{color:#fff !important;margin:0}
 html.st-b .ln:not(.sys) .bd{display:block;box-sizing:border-box;max-width:100%;padding:calc(7px * var(--fs)) calc(12px * var(--fs));border-radius:4px 14px 14px 14px;color:#16191c;text-shadow:none;font-weight:600}
 html.st-b .ln:not(.sys) .bd .amt{color:#b8860b}
@@ -1207,6 +1218,9 @@ html.st-b.lowbg .ln:not(.sys) .bd .amt{color:#ffd54a}
 html.st-c .ln:not(.sys){padding:calc(5px * var(--fs)) calc(14px * var(--fs));border-radius:999px;border:1.5px solid;margin:0 0 6px}
 html.st-c .ln.wr:not(.sys){border-radius:16px}
 html.st-c .ln[data-s=cz]{border-color:#3BE0A0}html.st-c .ln[data-s=yt]{border-color:#FF7A72}
+/* 닉네임 색 = 사람마다 (A·B·C의 플랫폼 색보다 우선). B는 게임 화면 위에 있으니 외곽선 그림자 */
+html.nc-user .ln:not(.sys)[data-s] .nk{color:var(--uc) !important}
+html.nc-user.st-b .ln:not(.sys)[data-s] .nk{text-shadow:-1px -1px 0 #000,1px -1px 0 #000,-1px 1px 0 #000,1px 1px 0 #000,0 0 4px #000}
 html.cssbg.st-a .ln:not(.sys){background:rgba(12,14,18,calc(.74 * var(--bgo)))}
 html.cssbg.st-b .ln:not(.sys) .bd{background:rgba(248,249,250,calc(.92 * var(--bgo)))}
 html.cssbg.st-c .ln:not(.sys){background:rgba(12,14,18,calc(.62 * var(--bgo)))}
@@ -1240,14 +1254,17 @@ const ov=window.ov={mode:'view', target:'cz', max:15, fair:true, view:'mix', las
 H.classList.add('v-mix');
 const api=()=>window.pywebview&&window.pywebview.api;
 function hue(s){let h=0;for(const ch of s)h=(h*31+ch.charCodeAt(0))>>>0;return 'hsl('+(h%360)+',75%,72%)';}
+// 사람마다 고정 색: 플랫폼 + 사용자 고유값(없으면 닉네임)을 FNV-1a로 해시 → 어두운 배경에서 잘 보이는 10색 중 하나 (다시 켜도 같은 색)
+const UPAL=['#FFB86B','#7CC7FF','#C9A7FF','#FFD95A','#FF8FC7','#8CE99A','#6EE7E7','#FFA3A3','#B8E0FF','#E6C79C'];
+function ucol(m){ const s=m.s+':'+(m.u||m.n||''); let h=0x811c9dc5; for(let i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=Math.imul(h,0x01000193)>>>0; } return UPAL[h%UPAL.length]; }
 function line(m){
   const d=document.createElement('div'); d.className='ln'+(m.s==='sys'?' sys':''); d.dataset.s=m.s; if(m.k) d.dataset.k=m.k; d.dataset.t=Date.now();
   // .hd = [점][배지][닉네임], .bd = [후원 금액][글]  (기본 모양에선 그냥 한 줄로 이어짐, B 모양에선 닉네임 줄 + 말풍선)
   const hd=document.createElement('span'); hd.className='hd'; d.appendChild(hd);
   const bd=document.createElement('span'); bd.className='bd'; d.appendChild(bd);
   const dt=document.createElement('span'); dt.className='dt'; hd.appendChild(dt);
-  const b=document.createElement('span'); b.className='b '+m.s; b.textContent=m.s==='cz'?'치지직':m.s==='yt'?'유튜브':'알림'; hd.appendChild(b);
-  if(m.n){const n=document.createElement('span'); n.className='nk'; n.textContent=m.n; n.style.color=m.c||hue(m.n); hd.appendChild(n);}
+  const b=document.createElement('span'); b.className='b '+m.s; b.textContent=m.s==='cz'?'치':m.s==='yt'?'유':'알림'; if(m.s==='cz'||m.s==='yt') b.title=m.s==='cz'?'치지직':'유튜브'; hd.appendChild(b);
+  if(m.n){const n=document.createElement('span'); n.className='nk'; n.textContent=m.n; n.style.color=m.c||hue(m.n); n.style.setProperty('--uc',ucol(m)); hd.appendChild(n);}
   if(m.a){const a=document.createElement('span'); a.className='amt'; a.textContent=m.a; bd.appendChild(a);}
   for(const p of (m.p||[])){
     if(typeof p==='string') bd.appendChild(document.createTextNode(p));
@@ -1286,7 +1303,7 @@ ov.dump=function(){ const t=el=>[...el.children].map(c=>(c.dataset.k||'-')+' | '
 ov.cfg=function(c){ const on=!!c.auto_hide, sec=Math.max(5,Math.min(600,+c.auto_hide_sec||15));
   if(on!==ov.ah.on||sec!==ov.ah.sec){ ov.ah.on=on; ov.ah.sec=sec; ov.ahArm(); }
   ov.fair=c.fair_share!==false; ov.setView(c.view_mode||'mix');
-  ov.max=c.max_lines||15; H.style.setProperty('--op',c.opacity/100); H.style.setProperty('--fs',c.font_scale/100); H.classList.toggle('nobadge',!c.show_badge);
+  ov.max=c.max_lines||15; H.style.setProperty('--op',c.opacity/100); H.style.setProperty('--fs',c.font_scale/100); H.classList.toggle('nobadge',!c.show_badge); H.classList.toggle('nc-user',c.nick_color!=='platform');
   // 채팅 모양 + 배경 불투명도 (상자 배경 = 기본 알파 × 배경 불투명도 × 불투명도(--op) × 사라지는 정도)
   const st=/^(basic|a|b|c)$/.test(c.chat_style)?c.chat_style:'basic'; ov.style=st; ov.bgo=Math.max(0,Math.min(100,+c.bg_opacity))/100;
   if(isNaN(ov.bgo)) ov.bgo=1;
@@ -1505,6 +1522,10 @@ class SettingsApi:
                 self._app.cfg[key] = max(lo, min(hi, int(float(value))))
             except (TypeError, ValueError):
                 return self._app.cfg[key]
+        elif key == "nick_color":
+            if value not in NICK_COLORS:
+                return self._app.cfg[key]
+            self._app.cfg[key] = value
         elif key == "chat_style":
             if value not in CHAT_STYLES:
                 return self._app.cfg[key]
@@ -1853,7 +1874,7 @@ class App:
 
     def push_cfg(self):
         c = {k: self.cfg[k] for k in ("opacity", "max_lines", "font_scale", "show_badge", "auto_hide", "auto_hide_sec",
-                                      "view_mode", "fair_share", "chat_style", "bg_opacity", "fade_old", "fade_sec")}
+                                      "view_mode", "fair_share", "chat_style", "bg_opacity", "fade_old", "fade_sec", "nick_color")}
         c["bd"] = bool(self.backdrop and self.backdrop.ok)
         self._ov_js("ov.cfg(" + json.dumps(c) + ")")
 
@@ -2109,7 +2130,7 @@ class App:
                 continue
             item = {"s": p, "n": str(m.get("n", ""))[:60], "c": str(m.get("c", ""))[:40],
                     "a": str(m.get("a", ""))[:30], "p": m.get("p") or [],
-                    "id": str(m.get("id") or "")[:120]}
+                    "id": str(m.get("id") or "")[:120], "u": str(m.get("u") or "")[:80]}
             try:
                 item["t"] = int(m.get("t") or 0)
             except (TypeError, ValueError):
@@ -3426,6 +3447,9 @@ input[type=range]{accent-color:var(--cz);width:100%;margin:0}
 .seg i b{flex:1;border-radius:2px}
 .seg i.col{flex-direction:column}
 .seg.st4{grid-template-columns:repeat(4,1fr)}
+.seg.nc2{grid-template-columns:repeat(2,1fr)}.seg.nc2 button{height:46px;flex-direction:row;gap:8px}
+.seg i.nc{width:auto;height:auto;gap:4px;align-items:center;font-style:normal;font-size:11px;font-weight:700}
+.seg i.nc em{display:inline-block;width:14px;height:14px;line-height:14px;border-radius:4px;font-size:9px;text-align:center;font-style:normal}
 .seg i.pv{flex-direction:column;align-items:flex-start;gap:3px;width:44px;height:20px}
 .seg i.pv u{display:block;height:8px;border-radius:2px}
 .seg i.pv u.l1{width:40px;height:3px;margin-top:3px;background:#cfd3da}.seg i.pv u.l2{width:28px;height:3px;margin-top:3px;background:#cfd3da}
@@ -3523,11 +3547,17 @@ footer .new{color:var(--amber);font-weight:700}
    <button data-st="c"><i class="pv"><u class="bc"></u><u class="bc s yt"></u></i>C 캡슐 테두리</button>
   </div>
  </div>
+ <div class="fld"><span class="lbl">닉네임 색</span>
+  <div class="seg nc2" id="ncseg">
+   <button data-nc="user"><i class="nc"><em style="background:#3BE0A0;color:#0b1f17">치</em><span style="color:#FFB86B">하늘</span><span style="color:#7CC7FF">별빛</span><span style="color:#C9A7FF">도토리</span></i>유저별 색</button>
+   <button data-nc="platform"><i class="nc"><span style="color:#3BE0A0">하늘</span><span style="color:#3BE0A0">별빛</span><span style="color:#FF7A72">도토리</span></i>플랫폼 색</button>
+  </div>
+ </div>
  <div class="rng"><label for="opacity"><span>불투명도 <span style="color:var(--mut)">(글자 · 상자 전체)</span></span><span id="v_opacity"></span></label><input type="range" min="20" max="100" id="opacity"></div>
  <div class="rng" id="bgrow"><label for="bg_opacity"><span>상자 배경 불투명도 <span style="color:var(--mut)" id="bghint">(A·B·C 모양에서)</span></span><span id="v_bg_opacity"></span></label><input type="range" min="0" max="100" step="5" id="bg_opacity"></div>
  <div class="rng"><label for="font_scale"><span>글자 크기</span><span id="v_font_scale"></span></label><input type="range" min="60" max="200" step="5" id="font_scale"></div>
  <div class="rng"><label for="max_lines"><span>보여줄 채팅 줄 수</span><span id="v_max_lines"></span></label><input type="range" min="1" max="50" id="max_lines"></div>
- <label class="chk"><input type="checkbox" id="show_badge"> 줄 앞에 [치지직] / [유튜브] 표시</label>
+ <label class="chk"><input type="checkbox" id="show_badge"> 닉네임 앞에 플랫폼 배지(치 / 유) 표시</label>
  <div class="box">
   <div class="swrow"><span class="t"><b>채팅 없으면 자동 숨김</b><span>새 채팅이 오면 다시 나타나요. 입력·위치 조정 중엔 숨기지 않아요.</span></span><button class="sw" id="auto_hide" aria-label="자동 숨김 켜기/끄기"></button></div>
   <div class="row" id="ahrow" style="font-size:12px;color:var(--sub)"><label for="auto_hide_sec">숨기기까지</label><input class="inp num" type="number" id="auto_hide_sec" min="5" max="600"><span>초 (5~600)</span></div>
@@ -3583,6 +3613,7 @@ function render(){ const c=state.cfg;
  $('kmsg').className='msg err'; $('kmsg').textContent = errs.length ? '다른 프로그램(또는 v2)이 쓰고 있어요: '+errs.map(i=>c[HK[i-1]]).join(', ') : '';
  for(const k of ['opacity','max_lines','font_scale','bg_opacity']){ $(k).value=c[k]; showVal(k); }
  const st=c.chat_style||'basic'; document.querySelectorAll('#stseg button').forEach(b=>b.classList.toggle('on',b.dataset.st===st));
+ const nc=c.nick_color==='platform'?'platform':'user'; document.querySelectorAll('#ncseg button').forEach(b=>b.classList.toggle('on',b.dataset.nc===nc));
  $('bgrow').style.opacity=st==='basic'?.45:1; $('bghint').textContent=st==='basic'?'(A·B·C 모양에서 쓰여요)':'(0%면 배경 없음)';
  $('fade_old').classList.toggle('on',!!c.fade_old); $('fdrow').style.opacity=c.fade_old?1:.45; $('fade_sec').value=c.fade_sec;
  for(const k of ['show_badge','edge_ua_login']) $(k).checked=!!c[k];
@@ -3694,6 +3725,7 @@ $('preset_hk_mod').addEventListener('change', async e=>{ await api().set_value('
 function showVal(k){ const v=$(k).value; $('v_'+k).textContent = k==='max_lines' ? v+'줄' : v+'%'; }
 for(const k of ['opacity','max_lines','font_scale','bg_opacity']) $(k).addEventListener('input', e=>{ showVal(k); api().set_value(k, e.target.value); state.cfg[k]=+e.target.value; });
 document.querySelectorAll('#stseg button').forEach(b=>b.onclick=async ()=>{ const v=await api().set_value('chat_style', b.dataset.st); if(v) state.cfg.chat_style=v; render(); });
+document.querySelectorAll('#ncseg button').forEach(b=>b.onclick=async ()=>{ const v=await api().set_value('nick_color', b.dataset.nc); if(v) state.cfg.nick_color=v; render(); });
 $('fade_old').onclick=async ()=>{ const v=!state.cfg.fade_old; await api().set_value('fade_old', v); state.cfg.fade_old=v; render(); };
 $('fade_sec').addEventListener('change', async e=>{ const v=await api().set_value('fade_sec', e.target.value); if(v!=null){ e.target.value=v; state.cfg.fade_sec=v; } });
 for(const k of ['show_badge','edge_ua_login']) $(k).addEventListener('change', e=>{ api().set_value(k, e.target.checked); state.cfg[k]=e.target.checked; });
