@@ -35,7 +35,7 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
-APP_VERSION = "3.6.0"
+APP_VERSION = "3.6.1"
 REPO = "tsoul1/chzzk-chat-overlay"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
@@ -70,6 +70,10 @@ DEFAULTS = {
     "obs_view": "follow",    # follow / mix / cz / yt
     "obs_fade": False,       # 송출 화면에서 오래된 줄 사라지기 (오버레이와 따로)
     "obs_fade_sec": 20,
+    "obs_sharp": True,       # 송출 화면 선명한 글자 (번짐 없는 테두리)
+    "obs_opacity": 100,      # 송출 화면 불투명도 (오버레이 불투명도와 따로)
+    "obs_align": "left",     # 가로 정렬: left / center / right
+    "obs_valign": "bottom",  # 쌓는 방향: bottom(아래부터) / top(위부터)
     "edge_ua_login": False,  # 구글 로그인이 막힐 때 Edge 표준 식별자로 로그인
     "presets": [],           # [{name, cz, yt, czn, ytn}] 즐겨찾기
     "recent": [],            # 최근 본 방송 (최대 10개)
@@ -89,6 +93,8 @@ VIEW_MODES = ("mix", "tb", "lr", "cz", "yt")
 CHAT_STYLES = ("basic", "a", "b", "c")
 NICK_COLORS = ("user", "platform")
 OBS_VIEWS = ("follow", "mix", "cz", "yt")
+OBS_ALIGNS = ("left", "center", "right")
+OBS_VALIGNS = ("bottom", "top")
 VIEW_NAME = {"mix": "혼합", "tb": "위아래 분할", "lr": "좌우 분할", "cz": "치지직만", "yt": "유튜브만"}
 PLAT_NAME = {"cz": "치지직", "yt": "유튜브"}
 PRESET_HID = 10          # 단축키 ID 11..19 = 프리셋 1..9
@@ -290,13 +296,18 @@ def load_config():
     cfg["fade_old"] = bool(cfg.get("fade_old", False))
     if cfg.get("nick_color") not in NICK_COLORS:
         cfg["nick_color"] = "user"
-    for k, lo, hi in (("obs_port", 1024, 65535), ("obs_lines", 1, 100), ("obs_fade_sec", 5, 120)):
+    for k, lo, hi in (("obs_port", 1024, 65535), ("obs_lines", 1, 100), ("obs_fade_sec", 5, 120), ("obs_opacity", 10, 100)):
         try:
             cfg[k] = max(lo, min(hi, int(cfg.get(k, DEFAULTS[k]))))
         except (TypeError, ValueError):
             cfg[k] = DEFAULTS[k]
     cfg["obs_enabled"] = bool(cfg.get("obs_enabled", False))
     cfg["obs_fade"] = bool(cfg.get("obs_fade", False))
+    cfg["obs_sharp"] = bool(cfg.get("obs_sharp", True))
+    if cfg.get("obs_align") not in OBS_ALIGNS:
+        cfg["obs_align"] = "left"
+    if cfg.get("obs_valign") not in OBS_VALIGNS:
+        cfg["obs_valign"] = "bottom"
     if cfg.get("obs_style") not in ("follow",) + CHAT_STYLES:
         cfg["obs_style"] = "follow"
     if cfg.get("obs_view") not in OBS_VIEWS:
@@ -1399,11 +1410,27 @@ OBS_HTML = r"""<!DOCTYPE html><html class="cssbg"><head><meta charset="utf-8"><t
 html,body{margin:0;height:100%;background:transparent;overflow:hidden;font-family:'Malgun Gothic','맑은 고딕',sans-serif}
 #list{position:absolute;left:0;right:0;top:0;bottom:0;display:flex;flex-direction:column;justify-content:flex-end;overflow:hidden;padding:4px 6px;box-sizing:border-box}
 __CSS__
+/* 쌓는 방향: 위부터 = 맨 위에서 시작해 새 줄이 아래로 붙음 */
+html.va-top #list{justify-content:flex-start}
+/* 가로 정렬 (모든 모양). 여러 줄로 넘어간 글도 같은 쪽으로 */
+html.al-center .ln{text-align:center}html.al-right .ln{text-align:right}
+html.al-center.st-a .ln:not(.sys),html.al-center.st-b .ln:not(.sys),html.al-center.st-c .ln:not(.sys){align-self:center}
+html.al-right.st-a .ln:not(.sys),html.al-right.st-b .ln:not(.sys),html.al-right.st-c .ln:not(.sys){align-self:flex-end}
+html.al-center.st-b .ln:not(.sys){align-items:center}html.al-right.st-b .ln:not(.sys){align-items:flex-end}
+html.al-center.st-b .ln:not(.sys) .hd{margin:0 0 3px}html.al-right.st-b .ln:not(.sys) .hd{margin:0 2px 3px 0}
+html.al-center.st-b .ln:not(.sys) .bd{border-radius:14px}html.al-right.st-b .ln:not(.sys) .bd{border-radius:14px 4px 14px 14px}
+/* 선명한 글자: 번지는 그림자(0 0 4px) 없이 8방향 딱 떨어지는 테두리만. 굵기(--ow)는 글자 크기에 맞춰 정수 1px / 2px (소수점 px는 다시 번짐) */
+html.sharp{--nw:calc(-1 * var(--ow))}
+html.sharp body{-webkit-font-smoothing:antialiased;text-rendering:geometricPrecision}
+html.sharp .ln,html.sharp.st-b.lowbg .ln:not(.sys) .bd,html.sharp.nc-user.st-b .ln:not(.sys)[data-s] .nk,html.sharp.st-b .ln:not(.sys) .hd{text-shadow:var(--ow) 0 0 #000,var(--nw) 0 0 #000,0 var(--ow) 0 #000,0 var(--nw) 0 #000,var(--ow) var(--ow) 0 #000,var(--nw) var(--ow) 0 #000,var(--ow) var(--nw) 0 #000,var(--nw) var(--nw) 0 #000}
+html.sharp .b,html.sharp.st-b:not(.lowbg) .ln:not(.sys) .bd{text-shadow:none}
+/* 줄 높이를 정수 px로 (소수점 위치에 글자가 걸려 번지는 것 방지) */
+html.sharp .ln{line-height:var(--lhpx)}html.sharp .ln.sys{line-height:var(--lhpx2)}
 </style></head><body><div id="list"></div><script>
 const H=document.documentElement, list=document.getElementById('list'), Q=new URLSearchParams(location.search);
 __JS__
-// 프로그램 설정(S) + 주소 뒤 옵션(?lines=&fade=&style=&mode=&font=&bg=&op=&badge=&nick=)이 이김
-let S={style:'basic',view:'mix',lines:15,fade:0,opacity:100,font_scale:100,show_badge:true,nick_color:'user',bg_opacity:100,fair:true};
+// 프로그램 설정(S) + 주소 뒤 옵션(?lines=&fade=&style=&mode=&font=&bg=&op=&badge=&nick=&sharp=&align=&valign=)이 이김
+let S={style:'basic',view:'mix',lines:15,fade:0,opacity:100,font_scale:100,show_badge:true,nick_color:'user',bg_opacity:100,fair:true,sharp:true,align:'left',valign:'bottom'};
 let C=S, all=[], keys=new Set(), lastAt={cz:0,yt:0};
 function qn(k,lo,hi){ if(!Q.has(k)) return null; const v=parseInt(Q.get(k),10); return isNaN(v)?null:Math.max(lo,Math.min(hi,v)); }
 function eff(){ const c=Object.assign({},S); let v;
@@ -1416,12 +1443,19 @@ function eff(){ const c=Object.assign({},S); let v;
   const md={mixed:'mix',mix:'mix',chzzk:'cz',cz:'cz',youtube:'yt',yt:'yt'}[(Q.get('mode')||'').toLowerCase()]; if(md) c.view=md;
   if(Q.has('badge')) c.show_badge=Q.get('badge')!=='0';
   const nc=(Q.get('nick')||'').toLowerCase(); if(nc==='user'||nc==='platform') c.nick_color=nc;
+  if(Q.has('sharp')) c.sharp=Q.get('sharp')!=='0';
+  const al=(Q.get('align')||'').toLowerCase(); if(/^(left|center|right)$/.test(al)) c.align=al;
+  const va=(Q.get('valign')||'').toLowerCase(); if(va==='top'||va==='bottom') c.valign=va;
   return c; }
 function applyCfg(){ C=eff();
   H.style.setProperty('--op',C.opacity/100); H.style.setProperty('--fs',C.font_scale/100);
   H.classList.toggle('nobadge',!C.show_badge); H.classList.toggle('nc-user',C.nick_color!=='platform');
   const bgo=Math.max(0,Math.min(100,+C.bg_opacity))/100; H.style.setProperty('--bgo',isNaN(bgo)?1:bgo); H.classList.toggle('lowbg',.92*bgo<.5);
   for(const x of ['basic','a','b','c']) H.classList.toggle('st-'+x,x===C.style);
+  H.classList.toggle('sharp',C.sharp!==false);
+  for(const x of ['center','right']) H.classList.toggle('al-'+x,x===C.align);
+  H.classList.toggle('va-top',C.valign==='top');
+  const fs=(+C.font_scale||100)/100; H.style.setProperty('--ow',(fs>=1.5?2:1)+'px'); H.style.setProperty('--lhpx',Math.round(14*fs*1.35)+'px'); H.style.setProperty('--lhpx2',Math.round(12*fs*1.35)+'px');
   render(); }
 const shown=m=>C.view==='mix'||m.s===C.view;
 function mk(m){ const d=line(m); d.dataset.t=m._t; return d; }
@@ -1435,6 +1469,9 @@ function trim(){ const max=C.lines;
     v.remove(); } }
 function post(){ if(C.style==='c'){ const lh=14*(C.font_scale/100)*1.35;
     for(const e of list.children) if(e.offsetHeight) e.classList.toggle('wr', e.offsetHeight>lh*1.8+12); }
+  // 위부터 쌓기: 화면 아래로 넘치면 새 줄이 잘리니 오래된 줄부터 뺌 (아래부터 쌓기는 위쪽이 잘려서 괜찮음)
+  if(C.valign==='top'){ const lim=list.getBoundingClientRect().bottom+1;
+    while(list.children.length>1 && list.lastElementChild.getBoundingClientRect().bottom>lim) list.firstElementChild.remove(); }
   fadeTick(); }
 function render(){ list.innerHTML=''; for(const m of all){ if(shown(m)){ list.appendChild(mk(m)); trim(); } } post(); }
 function add(arr){ const now=Date.now();
@@ -1500,8 +1537,9 @@ class ObsServer:
         if v == "follow":
             v = c["view_mode"] if c["view_mode"] in ("cz", "yt") else "mix"
         return {"style": st, "view": v, "lines": c["obs_lines"], "fade": c["obs_fade_sec"] if c["obs_fade"] else 0,
-                "opacity": c["opacity"], "font_scale": c["font_scale"], "show_badge": bool(c["show_badge"]),
-                "nick_color": c["nick_color"], "bg_opacity": c["bg_opacity"], "fair": c.get("fair_share") is not False}
+                "opacity": c["obs_opacity"], "font_scale": c["font_scale"], "show_badge": bool(c["show_badge"]),
+                "nick_color": c["nick_color"], "bg_opacity": c["bg_opacity"], "fair": c.get("fair_share") is not False,
+                "sharp": bool(c["obs_sharp"]), "align": c["obs_align"], "valign": c["obs_valign"]}
 
     def apply(self):
         """설정(켜기/포트)에 맞게 서버를 켜거나 끄거나 다시 엶."""
@@ -1835,14 +1873,18 @@ class SettingsApi:
         a = self._app
         c = a.cfg
         try:
-            if key in ("obs_enabled", "obs_fade"):
+            if key in ("obs_enabled", "obs_fade", "obs_sharp"):
                 c[key] = bool(value)
-            elif key in ("obs_port", "obs_lines", "obs_fade_sec"):
-                lo, hi = {"obs_port": (1024, 65535), "obs_lines": (1, 100), "obs_fade_sec": (5, 120)}[key]
+            elif key in ("obs_port", "obs_lines", "obs_fade_sec", "obs_opacity"):
+                lo, hi = {"obs_port": (1024, 65535), "obs_lines": (1, 100), "obs_fade_sec": (5, 120), "obs_opacity": (10, 100)}[key]
                 c[key] = max(lo, min(hi, int(float(value))))
             elif key == "obs_style" and value in ("follow",) + CHAT_STYLES:
                 c[key] = value
             elif key == "obs_view" and value in OBS_VIEWS:
+                c[key] = value
+            elif key == "obs_align" and value in OBS_ALIGNS:
+                c[key] = value
+            elif key == "obs_valign" and value in OBS_VALIGNS:
                 c[key] = value
             else:
                 return {"v": c.get(key), "st": a.obs.state()}
@@ -3780,6 +3822,7 @@ input[type=range]{accent-color:var(--cz);width:100%;margin:0}
 .seg i.col{flex-direction:column}
 .seg.st4{grid-template-columns:repeat(4,1fr)}
 .seg.nc2{grid-template-columns:repeat(2,1fr)}.seg.nc2 button{height:46px;flex-direction:row;gap:8px}
+.seg.nc3{grid-template-columns:repeat(3,1fr)}.seg.nc3 button{height:40px}
 .seg i.nc{width:auto;height:auto;gap:4px;align-items:center;font-style:normal;font-size:11px;font-weight:700}
 .seg i.nc em{display:inline-block;width:14px;height:14px;line-height:14px;border-radius:4px;font-size:9px;text-align:center;font-style:normal}
 .seg i.pv{flex-direction:column;align-items:flex-start;gap:3px;width:44px;height:20px}
@@ -3951,7 +3994,21 @@ footer .new{color:var(--amber);font-weight:700}
   <div class="swrow"><span class="t"><b>오래된 줄 사라지기 (송출 화면)</b><span>오버레이 설정과 따로예요. 오버레이를 숨기거나 자동 숨김돼도 송출 화면은 그대로 보여요.</span></span><button class="sw" id="obs_fade" aria-label="송출 화면 오래된 줄 사라지기 켜기/끄기"></button></div>
   <div class="row" id="ofdrow" style="font-size:12px;color:var(--sub)"><label for="obs_fade_sec">사라지기까지</label><input class="inp num" type="number" id="obs_fade_sec" min="5" max="120"><span>초 (5~120)</span></div>
  </div>
- <p class="note">글자 크기 · 불투명도 · 배지 · 닉네임 색 · 상자 배경 불투명도는 [보기] 탭 설정을 따라요.</p>
+ <div class="fld"><span class="lbl">가로 정렬</span>
+  <div class="seg nc3" id="obsalseg">
+   <button data-al="left">왼쪽</button><button data-al="center">가운데</button><button data-al="right">오른쪽</button>
+  </div>
+ </div>
+ <div class="fld"><span class="lbl">쌓는 방향</span>
+  <div class="seg nc2" id="obsvaseg">
+   <button data-va="bottom">아래부터 (새 줄이 맨 아래)</button><button data-va="top">위부터 (맨 위에서 시작)</button>
+  </div>
+ </div>
+ <div class="box">
+  <div class="swrow"><span class="t"><b>선명한 글자</b><span>번지는 그림자 없이 또렷한 테두리만 그려요. OBS 화면에서 글자가 흐릿하면 켜 두세요.</span></span><button class="sw" id="obs_sharp" aria-label="송출 화면 선명한 글자 켜기/끄기"></button></div>
+ </div>
+ <div class="rng"><label for="obs_opacity"><span>송출 불투명도 (오버레이와 따로)</span><span id="v_obs_opacity"></span></label><input type="range" min="10" max="100" id="obs_opacity"></div>
+ <p class="note">글자 크기 · 배지 · 닉네임 색 · 상자 배경 불투명도는 [보기] 탭 설정을 따라요.</p>
  <div class="box">
   <h2>OBS에 넣는 방법</h2>
   <ol class="steps">
@@ -3969,8 +4026,11 @@ footer .new{color:var(--amber);font-weight:700}
    <tr><td><code>?font=120</code></td><td>글자 크기 %</td></tr>
    <tr><td><code>?bg=60</code> <code>?op=90</code></td><td>상자 배경 / 전체 불투명도 %</td></tr>
    <tr><td><code>?badge=0</code> <code>?nick=platform</code></td><td>배지 숨김 / 닉네임 플랫폼 색</td></tr>
+   <tr><td><code>?align=right</code></td><td>가로 정렬: left · center · right</td></tr>
+   <tr><td><code>?valign=top</code></td><td>쌓는 방향: bottom(아래부터) · top(위부터)</td></tr>
+   <tr><td><code>?sharp=0</code></td><td>선명한 글자 끄기 (예전 번지는 테두리)</td></tr>
   </table>
-  <p class="note">여러 개는 &amp;로 이어요. 예: <code id="obsex">…/obs?lines=10&amp;style=a&amp;mode=chzzk</code></p>
+  <p class="note">여러 개는 &amp;로 이어요. 주소 옵션이 위 설정보다 우선해요. 예: <code id="obsex">…/obs?lines=10&amp;style=a&amp;align=right</code></p>
  </div>
 </section>
 </main>
@@ -4024,7 +4084,10 @@ function renderObs(c){ $('obs_enabled').classList.toggle('on',!!c.obs_enabled);
  document.querySelectorAll('#obsstseg button').forEach(b=>b.classList.toggle('on',b.dataset.st===c.obs_style));
  document.querySelectorAll('#obsvseg button').forEach(b=>b.classList.toggle('on',b.dataset.v===c.obs_view));
  $('obs_lines').value=c.obs_lines; $('v_obs_lines').textContent=c.obs_lines+'줄';
- $('obs_fade').classList.toggle('on',!!c.obs_fade); $('ofdrow').style.opacity=c.obs_fade?1:.45; if(document.activeElement!==$('obs_fade_sec')) $('obs_fade_sec').value=c.obs_fade_sec; }
+ $('obs_fade').classList.toggle('on',!!c.obs_fade); $('ofdrow').style.opacity=c.obs_fade?1:.45; if(document.activeElement!==$('obs_fade_sec')) $('obs_fade_sec').value=c.obs_fade_sec;
+ $('obs_sharp').classList.toggle('on',!!c.obs_sharp); $('obs_opacity').value=c.obs_opacity; $('v_obs_opacity').textContent=c.obs_opacity+'%';
+ document.querySelectorAll('#obsalseg button').forEach(b=>b.classList.toggle('on',b.dataset.al===c.obs_align));
+ document.querySelectorAll('#obsvaseg button').forEach(b=>b.classList.toggle('on',b.dataset.va===c.obs_valign)); }
 function renderObsSt(o){ const e=$('obsst');
  if(o.on){ e.textContent='● 켜짐 · '+o.url; e.className='c-ok'; $('obscl').textContent = o.clients ? '· 보고 있는 화면 '+o.clients+'개' : '· 아직 연결된 화면 없음'; }
  else if(o.err){ e.textContent='▲ '+o.err; e.className='c-warn'; $('obscl').textContent=''; }
@@ -4044,6 +4107,11 @@ $('obs_lines').addEventListener('input', e=>{ $('v_obs_lines').textContent=e.tar
 $('obs_lines').addEventListener('change', e=>obsSet('obs_lines', e.target.value));
 document.querySelectorAll('#obsstseg button').forEach(b=>b.onclick=()=>obsSet('obs_style', b.dataset.st));
 document.querySelectorAll('#obsvseg button').forEach(b=>b.onclick=()=>obsSet('obs_view', b.dataset.v));
+document.querySelectorAll('#obsalseg button').forEach(b=>b.onclick=()=>obsSet('obs_align', b.dataset.al));
+document.querySelectorAll('#obsvaseg button').forEach(b=>b.onclick=()=>obsSet('obs_valign', b.dataset.va));
+$('obs_sharp').onclick=()=>obsSet('obs_sharp', !state.cfg.obs_sharp);
+$('obs_opacity').addEventListener('input', e=>{ $('v_obs_opacity').textContent=e.target.value+'%'; });
+$('obs_opacity').addEventListener('change', e=>obsSet('obs_opacity', e.target.value));
 // ---- 상태 (머리 카드 / 연결 해제 버튼 / 계정 / 아래 줄)
 function connText(s){
  if(!s.enabled) return ['○ 연결 해제됨','c-mut'];
