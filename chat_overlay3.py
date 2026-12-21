@@ -10,11 +10,14 @@
 """
 import collections
 import ctypes
+import http.server
 import json
 import os
 import queue
 import re
 import shutil
+import socket
+import socketserver
 import subprocess
 import sys
 import threading
@@ -32,7 +35,7 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
-APP_VERSION = "3.5.1"
+APP_VERSION = "3.6.0"
 REPO = "tsoul1/chzzk-chat-overlay"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
@@ -59,6 +62,14 @@ DEFAULTS = {
     "fade_old": False,       # 오래된 줄 서서히 사라지기
     "nick_color": "user",    # 닉네임 색: user(사람마다 다른 색 + 플랫폼 배지) / platform(예전처럼 플랫폼 색)
     "fade_sec": 20,
+    # 방송 송출(OBS 브라우저 소스): 내 컴퓨터(127.0.0.1)에서만 열리는 채팅 페이지
+    "obs_enabled": False,
+    "obs_port": 18765,
+    "obs_lines": 15,
+    "obs_style": "follow",   # follow(오버레이 따라) / basic / a / b / c
+    "obs_view": "follow",    # follow / mix / cz / yt
+    "obs_fade": False,       # 송출 화면에서 오래된 줄 사라지기 (오버레이와 따로)
+    "obs_fade_sec": 20,
     "edge_ua_login": False,  # 구글 로그인이 막힐 때 Edge 표준 식별자로 로그인
     "presets": [],           # [{name, cz, yt, czn, ytn}] 즐겨찾기
     "recent": [],            # 최근 본 방송 (최대 10개)
@@ -77,6 +88,7 @@ ID_TOGGLE, ID_CZ, ID_YT, ID_VIEW, ID_BUG = 1, 2, 3, 4, 5
 VIEW_MODES = ("mix", "tb", "lr", "cz", "yt")
 CHAT_STYLES = ("basic", "a", "b", "c")
 NICK_COLORS = ("user", "platform")
+OBS_VIEWS = ("follow", "mix", "cz", "yt")
 VIEW_NAME = {"mix": "혼합", "tb": "위아래 분할", "lr": "좌우 분할", "cz": "치지직만", "yt": "유튜브만"}
 PLAT_NAME = {"cz": "치지직", "yt": "유튜브"}
 PRESET_HID = 10          # 단축키 ID 11..19 = 프리셋 1..9
@@ -278,6 +290,17 @@ def load_config():
     cfg["fade_old"] = bool(cfg.get("fade_old", False))
     if cfg.get("nick_color") not in NICK_COLORS:
         cfg["nick_color"] = "user"
+    for k, lo, hi in (("obs_port", 1024, 65535), ("obs_lines", 1, 100), ("obs_fade_sec", 5, 120)):
+        try:
+            cfg[k] = max(lo, min(hi, int(cfg.get(k, DEFAULTS[k]))))
+        except (TypeError, ValueError):
+            cfg[k] = DEFAULTS[k]
+    cfg["obs_enabled"] = bool(cfg.get("obs_enabled", False))
+    cfg["obs_fade"] = bool(cfg.get("obs_fade", False))
+    if cfg.get("obs_style") not in ("follow",) + CHAT_STYLES:
+        cfg["obs_style"] = "follow"
+    if cfg.get("obs_view") not in OBS_VIEWS:
+        cfg["obs_view"] = "follow"
     for k in ("cz_enabled", "yt_enabled", "cz_was_logged", "yt_was_logged", "tray_tip_shown"):
         cfg[k] = bool(cfg.get(k, DEFAULTS[k]))
     cfg["preset_hotkeys"] = bool(cfg.get("preset_hotkeys", True))
@@ -1368,6 +1391,264 @@ window.addEventListener('pywebviewready',()=>{ try{api().ready();}catch(e){} });
 
 BLANK_HTML = "<!DOCTYPE html><html><body style='font:13px sans-serif'>비어 있음</body></html>"
 
+# ---------------------------------------------------------------- 방송 송출 (OBS 브라우저 소스)
+# 오버레이와 같은 채팅 모양(CSS)·줄 그리기(JS)를 그대로 잘라 써서 모양이 똑같음. 배경은 진짜 투명이라 상자 배경은 CSS로 그림(cssbg).
+_OBS_CSS = OVERLAY_HTML[OVERLAY_HTML.index(".ln{color"):OVERLAY_HTML.index("#inbox{")]
+_OBS_LINE_JS = OVERLAY_HTML[OVERLAY_HTML.index("function hue("):OVERLAY_HTML.index("// 혼합 목록")]
+OBS_HTML = r"""<!DOCTYPE html><html class="cssbg"><head><meta charset="utf-8"><title>채팅 (방송 송출)</title><style>
+html,body{margin:0;height:100%;background:transparent;overflow:hidden;font-family:'Malgun Gothic','맑은 고딕',sans-serif}
+#list{position:absolute;left:0;right:0;top:0;bottom:0;display:flex;flex-direction:column;justify-content:flex-end;overflow:hidden;padding:4px 6px;box-sizing:border-box}
+__CSS__
+</style></head><body><div id="list"></div><script>
+const H=document.documentElement, list=document.getElementById('list'), Q=new URLSearchParams(location.search);
+__JS__
+// 프로그램 설정(S) + 주소 뒤 옵션(?lines=&fade=&style=&mode=&font=&bg=&op=&badge=&nick=)이 이김
+let S={style:'basic',view:'mix',lines:15,fade:0,opacity:100,font_scale:100,show_badge:true,nick_color:'user',bg_opacity:100,fair:true};
+let C=S, all=[], keys=new Set(), lastAt={cz:0,yt:0};
+function qn(k,lo,hi){ if(!Q.has(k)) return null; const v=parseInt(Q.get(k),10); return isNaN(v)?null:Math.max(lo,Math.min(hi,v)); }
+function eff(){ const c=Object.assign({},S); let v;
+  if((v=qn('lines',1,100))!==null) c.lines=v;
+  if((v=qn('fade',0,600))!==null) c.fade=v;
+  if((v=qn('font',50,300))!==null) c.font_scale=v;
+  if((v=qn('bg',0,100))!==null) c.bg_opacity=v;
+  if((v=qn('op',10,100))!==null) c.opacity=v;
+  const st=(Q.get('style')||'').toLowerCase(); if(/^(basic|a|b|c)$/.test(st)) c.style=st;
+  const md={mixed:'mix',mix:'mix',chzzk:'cz',cz:'cz',youtube:'yt',yt:'yt'}[(Q.get('mode')||'').toLowerCase()]; if(md) c.view=md;
+  if(Q.has('badge')) c.show_badge=Q.get('badge')!=='0';
+  const nc=(Q.get('nick')||'').toLowerCase(); if(nc==='user'||nc==='platform') c.nick_color=nc;
+  return c; }
+function applyCfg(){ C=eff();
+  H.style.setProperty('--op',C.opacity/100); H.style.setProperty('--fs',C.font_scale/100);
+  H.classList.toggle('nobadge',!C.show_badge); H.classList.toggle('nc-user',C.nick_color!=='platform');
+  const bgo=Math.max(0,Math.min(100,+C.bg_opacity))/100; H.style.setProperty('--bgo',isNaN(bgo)?1:bgo); H.classList.toggle('lowbg',.92*bgo<.5);
+  for(const x of ['basic','a','b','c']) H.classList.toggle('st-'+x,x===C.style);
+  render(); }
+const shown=m=>C.view==='mix'||m.s===C.view;
+function mk(m){ const d=line(m); d.dataset.t=m._t; return d; }
+// 줄 수 넘치면 오래된 줄부터. 혼합 + 공평 분배: 최근 2분 채팅이 있는 플랫폼은 최소 30% 남김 (오버레이와 같은 규칙)
+function trim(){ const max=C.lines;
+  while(list.children.length>max){ let v=list.firstElementChild;
+    if(C.view==='mix'&&C.fair){ const now=Date.now(), cnt={}, minN=Math.ceil(max*0.3);
+      for(const c of list.children) cnt[c.dataset.s]=(cnt[c.dataset.s]||0)+1;
+      const keep=s=>(s==='cz'||s==='yt')&&now-lastAt[s]<120000&&cnt[s]<=minN;
+      for(const c of list.children){ if(!keep(c.dataset.s)){ v=c; break; } } }
+    v.remove(); } }
+function post(){ if(C.style==='c'){ const lh=14*(C.font_scale/100)*1.35;
+    for(const e of list.children) if(e.offsetHeight) e.classList.toggle('wr', e.offsetHeight>lh*1.8+12); }
+  fadeTick(); }
+function render(){ list.innerHTML=''; for(const m of all){ if(shown(m)){ list.appendChild(mk(m)); trim(); } } post(); }
+function add(arr){ const now=Date.now();
+  for(const m of arr||[]){ if(!m||!m.k||keys.has(m.k)) continue; m._t=now; keys.add(m.k); all.push(m);
+    if(m.s==='cz'||m.s==='yt') lastAt[m.s]=now;
+    if(shown(m)){ list.appendChild(mk(m)); trim(); } }
+  while(all.length>300) keys.delete(all.shift().k);
+  post(); }
+// 유튜브 내 채팅 임시 줄 → 확정 줄: 그 자리에서 바꿈
+function rep(oldk,m){ const i=all.findIndex(x=>x.k===oldk); m._t=i>=0?all[i]._t:Date.now();
+  if(i>=0){ keys.delete(oldk); all[i]=m; keys.add(m.k); }
+  for(const e of [...list.children]) if(e.dataset.k===oldk) e.replaceWith(mk(m));
+  post(); }
+function fadeTick(){ const now=Date.now(), lim=C.fade*1000;
+  for(const e of list.children){ const g=C.fade>0 && now-(+e.dataset.t||now)>lim; if(g!==e.classList.contains('gone')) e.classList.toggle('gone',g); } }
+setInterval(fadeTick,500);
+applyCfg();
+// ?demo=1 : 채팅 없이 모양/위치 맞춰 보기용 예시 줄 (이 화면에서만)
+if(Q.get('demo')==='1'){ const D=[['cz','하늘','u1','안녕하세요!'],['yt','별빛','u2','오늘 방송 재밌네요 ㅋㅋ'],['cz','도토리','u3','보스 잡자'],
+  ['yt','구름','u4','이 채팅은 예시예요. 실제 방송 채팅이 여기에 나와요.'],['cz','바람','u5','ㅋㅋㅋㅋ'],['yt','달님','u6','화이팅!']]; let n=0;
+  const one=()=>{ const d=D[n%D.length]; n++; add([{s:d[0],n:d[1],u:d[2],p:[d[3]],k:'demo:'+n}]); };
+  for(let i=0;i<4;i++) one(); setInterval(one,2500); }
+else (function connect(){ const es=new EventSource('/events');
+  es.addEventListener('cfg',e=>{ try{ S=JSON.parse(e.data); applyCfg(); }catch(x){} });
+  es.addEventListener('init',e=>{ try{ const a=JSON.parse(e.data); all=[]; keys.clear(); lastAt={cz:0,yt:0}; list.innerHTML=''; add(a); }catch(x){} });
+  es.addEventListener('add',e=>{ try{ add(JSON.parse(e.data)); }catch(x){} });
+  es.addEventListener('rep',e=>{ try{ const d=JSON.parse(e.data); rep(d.old,d.m); }catch(x){} });
+  // 프로그램을 껐다 켜면 알아서 다시 연결 (끊긴 채로 닫히면 3초 뒤 새로)
+  es.onerror=()=>{ if(es.readyState===2){ es.close(); setTimeout(connect,3000); } };
+})();
+</script></body></html>""".replace("__CSS__", _OBS_CSS).replace("__JS__", _OBS_LINE_JS)
+
+
+class ObsServer:
+    """방송 송출용 작은 웹 서버. 127.0.0.1에만 열고, 채팅 메시지 말고는 아무것도 내보내지 않음.
+    GET /obs = 페이지, GET /events = 채팅 흐름(Server-Sent Events)."""
+    FIELDS = ("s", "n", "c", "a", "p", "k", "u")
+
+    def __init__(self, app):
+        self.app = app
+        self.httpd = None
+        self.port = None
+        self.err = ""
+        self.clients = set()
+        self.lock = threading.Lock()
+        self.op_lock = threading.Lock()
+
+    @classmethod
+    def clean(cls, item):
+        return {k: item.get(k) for k in cls.FIELDS if k in item}
+
+    def url(self, port=None):
+        return f"http://127.0.0.1:{port or self.app.cfg['obs_port']}/obs"
+
+    def state(self):
+        return {"on": bool(self.httpd), "url": self.url(self.port) if self.httpd else self.url(),
+                "err": self.err, "clients": len(self.clients)}
+
+    def cfg_payload(self):
+        c = self.app.cfg
+        st = c["chat_style"] if c["obs_style"] == "follow" else c["obs_style"]
+        v = c["obs_view"]
+        if v == "follow":
+            v = c["view_mode"] if c["view_mode"] in ("cz", "yt") else "mix"
+        return {"style": st, "view": v, "lines": c["obs_lines"], "fade": c["obs_fade_sec"] if c["obs_fade"] else 0,
+                "opacity": c["opacity"], "font_scale": c["font_scale"], "show_badge": bool(c["show_badge"]),
+                "nick_color": c["nick_color"], "bg_opacity": c["bg_opacity"], "fair": c.get("fair_share") is not False}
+
+    def apply(self):
+        """설정(켜기/포트)에 맞게 서버를 켜거나 끄거나 다시 엶."""
+        with self.op_lock:
+            c = self.app.cfg
+            want, port = bool(c.get("obs_enabled")), int(c.get("obs_port") or 18765)
+            if want and self.httpd and self.port == port:
+                return self.state()
+            self._stop()
+            self.err = ""
+            if not want:
+                return self.state()
+            try:
+                httpd = _ObsHTTPServer(("127.0.0.1", port), _ObsHandler)
+            except OSError as e:
+                self.err = (f"{port}번 포트를 다른 프로그램이 쓰고 있어요. 다른 번호로 바꿔 보세요."
+                            if getattr(e, "winerror", None) in (10048, 10013) or e.errno in (98, 10048, 13)
+                            else f"송출 서버를 열지 못했어요: {e}")
+                log(f"OBS 서버 오류: {e!r}")
+                return self.state()
+            httpd.obs = self
+            self.httpd, self.port = httpd, port
+            threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True).start()
+            log(f"OBS 서버 켬: {self.url(port)}")
+            return self.state()
+
+    def _stop(self):
+        h, self.httpd, self.port = self.httpd, None, None
+        if not h:
+            return
+        try:
+            h.shutdown()
+            h.server_close()
+        except Exception as e:  # noqa
+            log(f"OBS 서버 끄기 오류: {e!r}")
+        with self.lock:
+            for q in self.clients:
+                q.put(None)
+            self.clients.clear()
+        log("OBS 서버 끔")
+
+    def stop(self):
+        with self.op_lock:
+            self._stop()
+
+    @staticmethod
+    def _ev(name, data):
+        return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
+
+    def broadcast(self, name, data):
+        if not self.clients:
+            return
+        b = self._ev(name, data)
+        with self.lock:
+            for q in self.clients:
+                q.put(b)
+
+    def push_cfg(self):
+        self.broadcast("cfg", self.cfg_payload())
+
+    def add(self, items):
+        self.broadcast("add", [self.clean(x) for x in items if x.get("s") in ("cz", "yt")])
+
+    def rep(self, oldk, item):
+        self.broadcast("rep", {"old": oldk, "m": self.clean(item)})
+
+    def subscribe(self):
+        q = queue.Queue()
+        with self.lock:      # 등록과 '지금까지 채팅' 꺼내기를 한 번에 (사이에 온 줄은 페이지가 번호로 거름)
+            self.clients.add(q)
+            hist = [self.clean(x) for x in list(self.app.history)[-100:] if x.get("s") in ("cz", "yt")]
+        q.put(self._ev("cfg", self.cfg_payload()))
+        q.put(self._ev("init", hist))
+        return q
+
+    def unsubscribe(self, q):
+        with self.lock:
+            self.clients.discard(q)
+
+
+class _ObsHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False      # Windows에선 True면 이미 쓰는 포트에도 같이 열려 버림
+
+    def server_bind(self):
+        try:
+            self.socket.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_EXCLUSIVEADDRUSE", 0) or socket.SO_REUSEADDR, 1)
+        except OSError:
+            pass
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+
+
+class _ObsHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "ChzzkChatOverlay3"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _host_ok(self):
+        # 다른 사이트가 주소를 바꿔 치기(DNS rebinding)해서 읽어 가지 못하게: 127.0.0.1 / localhost 로 온 요청만
+        host = (self.headers.get("Host") or "").lower()
+        port = self.server.server_address[1]
+        return host in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+    def _send(self, code, body, ctype):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, b"forbidden", "text/plain; charset=utf-8")
+        path = self.path.split("?", 1)[0]
+        if path in ("/", "/obs", "/obs/"):
+            return self._send(200, OBS_HTML.encode("utf-8"), "text/html; charset=utf-8")
+        if path == "/events":
+            return self._events()
+        return self._send(404, b"not found", "text/plain; charset=utf-8")
+
+    def _events(self):
+        obs = self.server.obs
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        q = obs.subscribe()
+        try:
+            self.wfile.write(b"retry: 2000\n\n")
+            while True:
+                try:
+                    b = q.get(timeout=15)
+                except queue.Empty:
+                    b = b": ping\n\n"
+                if b is None:
+                    break
+                self.wfile.write(b)
+        except (OSError, ValueError):
+            pass
+        finally:
+            obs.unsubscribe(q)
+
 
 # ---------------------------------------------------------------- 앱
 class OverlayApi:
@@ -1546,6 +1827,48 @@ class SettingsApi:
         self._app.push_cfg()
         return self._app.cfg[key]
 
+    # ---- 방송 송출 (OBS)
+    def obs_state(self):
+        return self._app.obs.state()
+
+    def obs_set(self, key, value):
+        a = self._app
+        c = a.cfg
+        try:
+            if key in ("obs_enabled", "obs_fade"):
+                c[key] = bool(value)
+            elif key in ("obs_port", "obs_lines", "obs_fade_sec"):
+                lo, hi = {"obs_port": (1024, 65535), "obs_lines": (1, 100), "obs_fade_sec": (5, 120)}[key]
+                c[key] = max(lo, min(hi, int(float(value))))
+            elif key == "obs_style" and value in ("follow",) + CHAT_STYLES:
+                c[key] = value
+            elif key == "obs_view" and value in OBS_VIEWS:
+                c[key] = value
+            else:
+                return {"v": c.get(key), "st": a.obs.state()}
+        except (TypeError, ValueError):
+            return {"v": c.get(key), "st": a.obs.state()}
+        save_config(c)
+        st = a.obs.apply() if key in ("obs_enabled", "obs_port") else a.obs.state()
+        a.obs.push_cfg()
+        return {"v": c[key], "st": st}
+
+    def obs_copy(self):
+        url = self._app.obs.state()["url"]
+        try:
+            from System.Windows.Forms import Clipboard
+            ok = self._app._ui(lambda f: Clipboard.SetText(url) or True, self._app.settings)
+            return {"ok": bool(ok), "url": url}
+        except Exception as e:  # noqa
+            log(f"주소 복사 오류: {e!r}")
+            return {"ok": False, "url": url}
+
+    def obs_open(self, demo=False):
+        st = self._app.obs.state()
+        if st["on"]:
+            os.startfile(st["url"] + ("?demo=1" if demo else ""))
+        return st["on"]
+
     def set_edit(self, on):
         self._app.set_mode("edit" if on else "view")
         return on
@@ -1603,6 +1926,7 @@ class App:
         self._nv_saved = None
         self.tray = Tray(self)
         self.backdrop = Backdrop(self)
+        self.obs = ObsServer(self)
         self.src_shown = {"cz": False, "yt": False}
         self.src_hwnd = {}
         self.sending = threading.Lock()
@@ -1710,6 +2034,7 @@ class App:
         threading.Thread(target=self._emit_loop, daemon=True).start()
         self.tray.start()
         self.backdrop.start()
+        threading.Thread(target=self.obs.apply, daemon=True).start()
         self.refresh_names_async()
         if not self.cfg.get("recent"):
             self.record_recent_async()
@@ -1877,6 +2202,7 @@ class App:
                                       "view_mode", "fair_share", "chat_style", "bg_opacity", "fade_old", "fade_sec", "nick_color")}
         c["bd"] = bool(self.backdrop and self.backdrop.ok)
         self._ov_js("ov.cfg(" + json.dumps(c) + ")")
+        self.obs.push_cfg()
 
     def _apply_style(self):
         h = self.hwnd
@@ -2185,6 +2511,7 @@ class App:
             self.render_log.append({"at": now, "op": "add", "init": init, "view": self.cfg.get("view_mode"), "k": it["k"],
                                     "s": it["s"], "n": it["n"], "t": it["t"], "text": self._plain(it["p"])[:300]})
         self._ov_js("ov.add(" + json.dumps(items, ensure_ascii=False) + (")" if init else ", true)"))
+        self.obs.add(items)     # 방송 송출 화면은 오버레이 숨김/자동 숨김과 상관없이 받음
 
     def _emit_rep(self, oldk, item):
         for i, h in enumerate(self.history):
@@ -2194,6 +2521,7 @@ class App:
                                 "k": item["k"], "s": item["s"], "n": item["n"], "t": item["t"],
                                 "text": self._plain(item["p"])[:300]})
         self._ov_js(f"ov.rep({json.dumps(oldk)}, {json.dumps(item, ensure_ascii=False)})")
+        self.obs.rep(oldk, item)
 
     def _emit_loop(self):
         """0.4초 모은 채팅을 플랫폼 시각순으로 내보냄. 한꺼번에 몰려오면(유튜브 묶음) 0.6초쯤에 걸쳐 나눠서."""
@@ -2373,7 +2701,7 @@ class App:
             d["acct"] = self.acct[p]
             src[p] = d
         return {"src": src, "vis": self.visible, "upd": dict(self.update, cur=current_version()),
-                "hk": self.cfg["toggle_hotkey"]}
+                "hk": self.cfg["toggle_hotkey"], "obs": self.obs.state()}
 
     def refresh_names_async(self):
         threading.Thread(target=self._refresh_names, daemon=True).start()
@@ -3342,6 +3670,10 @@ class App:
             except Exception as e:  # noqa
                 log(f"종료 때 쿠키 저장 오류: {e!r}")
         finally:
+            try:
+                self.obs.stop()
+            except Exception:  # noqa
+                pass
             self.tray.remove()
             for w in list(webview.windows):
                 try:
@@ -3459,6 +3791,11 @@ input[type=range]{accent-color:var(--cz);width:100%;margin:0}
 .seg i b.cz{background:var(--cz)}.seg i b.yt{background:var(--yt)}.seg i b.mx{background:linear-gradient(180deg,var(--cz) 0 33%,var(--yt) 33% 50%,var(--cz) 50% 66%,var(--yt) 66%)}
 #bugmsg{word-break:break-all}
 .msg a{color:var(--ok);cursor:pointer;text-decoration:underline;margin-left:6px}
+.obsurl{font-family:Consolas,'Malgun Gothic',monospace;font-size:12px;height:32px;color:var(--ok)}
+ol.steps{margin:0;padding-left:20px;font-size:12px;color:var(--sub);line-height:1.75}
+ol.steps b{color:var(--tx);font-weight:600}
+code{font-family:Consolas,monospace;font-size:11px;color:var(--tx);background:var(--hd);border:1px solid var(--bd2);border-radius:4px;padding:1px 5px}
+table.qp{border-collapse:collapse;font-size:12px;color:var(--sub)}table.qp td{padding:3px 10px 3px 0;vertical-align:top}
 .box.bug{flex-direction:row;align-items:center;gap:12px}
 .bug .mid{flex:1;display:flex;flex-direction:column;gap:2px}.bug .mid b{font-size:13px;font-weight:500}.bug .mid span{font-size:11px;color:var(--mut)}
 footer{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 18px;border-top:1px solid var(--bd);background:var(--hd);font-size:11px;color:var(--mut);flex:none}
@@ -3482,6 +3819,7 @@ footer .new{color:var(--amber);font-weight:700}
  <button role="tab" data-t="keys">단축키</button>
  <button role="tab" data-t="view">보기</button>
  <button role="tab" data-t="acct">계정</button>
+ <button role="tab" data-t="obs">방송 송출</button>
 </nav>
 <main>
 <!-- 방송 연결 -->
@@ -3582,6 +3920,59 @@ footer .new{color:var(--amber);font-weight:700}
  <p class="note">로그인은 껐다 켜도 유지돼요 (네이버 '로그인 상태 유지'를 안 켜도 돼요). 로그인이 풀리면 오버레이 위에도 알림이 떠요.</p>
  <label class="chk"><input type="checkbox" id="edge_ua_login"> 구글 로그인이 막히면 켜고 다시 로그인 (Edge 식별자 사용)</label>
 </section>
+<!-- 방송 송출 (OBS) -->
+<section class="pane" id="p-obs">
+ <div class="box">
+  <div class="swrow"><span class="t"><b>OBS로 채팅 송출</b><span>내 컴퓨터 안에서만 열리는 채팅 페이지를 켜요. 다른 기기나 인터넷에선 열 수 없어요.</span></span><button class="sw" id="obs_enabled" aria-label="방송 송출 켜기/끄기"></button></div>
+  <div class="row" style="font-size:12px"><span id="obsst" class="c-mut">○ 꺼짐</span><span id="obscl" class="c-mut"></span></div>
+  <div class="row"><input class="inp obsurl" id="obsurl" readonly aria-label="송출 주소"><button class="btn sm pri" id="obscopy" onclick="obsCopy()">주소 복사</button><button class="btn sm" id="obsopen" onclick="obsOpen(false)">브라우저로 열기</button></div>
+  <div class="row" style="font-size:12px;color:var(--sub)"><label for="obs_port">포트</label><input class="inp num" type="number" id="obs_port" min="1024" max="65535"><span>1024~65535 · 기본 18765</span><button class="btn plain sm" onclick="obsOpen(true)">예시 화면 열기</button></div>
+  <div class="msg" id="obsmsg"></div>
+ </div>
+ <div class="fld"><span class="lbl">송출 채팅 모양</span>
+  <div class="seg" id="obsstseg">
+   <button data-st="follow"><i class="pv"><u class="l1"></u><u class="ba s"></u></i>오버레이 따라</button>
+   <button data-st="basic"><i class="pv"><u class="l1"></u><u class="l2"></u></i>기본</button>
+   <button data-st="a"><i class="pv"><u class="ba"></u><u class="ba s"></u></i>A 상자</button>
+   <button data-st="b"><i class="pv"><u class="bb"></u><u class="bb s"></u></i>B 말풍선</button>
+   <button data-st="c"><i class="pv"><u class="bc"></u><u class="bc s yt"></u></i>C 캡슐</button>
+  </div>
+ </div>
+ <div class="fld"><span class="lbl">송출할 채팅</span>
+  <div class="seg st4" id="obsvseg">
+   <button data-v="follow"><i class="col"><b class="mx"></b></i>오버레이 따라</button>
+   <button data-v="mix"><i class="col"><b class="mx"></b></i>혼합</button>
+   <button data-v="cz"><i><b class="cz"></b></i>치지직만</button>
+   <button data-v="yt"><i><b class="yt"></b></i>유튜브만</button>
+  </div>
+ </div>
+ <div class="rng"><label for="obs_lines"><span>송출 채팅 줄 수</span><span id="v_obs_lines"></span></label><input type="range" min="1" max="50" id="obs_lines"></div>
+ <div class="box">
+  <div class="swrow"><span class="t"><b>오래된 줄 사라지기 (송출 화면)</b><span>오버레이 설정과 따로예요. 오버레이를 숨기거나 자동 숨김돼도 송출 화면은 그대로 보여요.</span></span><button class="sw" id="obs_fade" aria-label="송출 화면 오래된 줄 사라지기 켜기/끄기"></button></div>
+  <div class="row" id="ofdrow" style="font-size:12px;color:var(--sub)"><label for="obs_fade_sec">사라지기까지</label><input class="inp num" type="number" id="obs_fade_sec" min="5" max="120"><span>초 (5~120)</span></div>
+ </div>
+ <p class="note">글자 크기 · 불투명도 · 배지 · 닉네임 색 · 상자 배경 불투명도는 [보기] 탭 설정을 따라요.</p>
+ <div class="box">
+  <h2>OBS에 넣는 방법</h2>
+  <ol class="steps">
+   <li>위에서 송출을 켜고 <b>[주소 복사]</b>를 눌러요.</li>
+   <li>OBS <b>소스 목록 ＋ → 브라우저</b>를 고르고 이름을 정해요.</li>
+   <li><b>URL</b>에 붙여넣고 <b>너비 400 · 높이 600</b>(원하는 크기로) → 확인. 배경은 저절로 투명해요.</li>
+  </ol>
+  <p class="note">'OBS를 통해 오디오 제어'는 켜든 끄든 상관없어요 (소리 없음). 이 프로그램을 OBS보다 늦게 켰다면 소스 속성의 [현재 페이지 새로고침]을 눌러 주세요. 프로그램을 다시 켜면 송출 화면은 알아서 다시 연결돼요. 포트를 바꾸면 주소도 바뀌니 OBS URL도 바꿔 주세요.</p>
+  <h2>주소 뒤에 붙이는 옵션 (선택)</h2>
+  <table class="qp">
+   <tr><td><code>?lines=10</code></td><td>줄 수 (1~100)</td></tr>
+   <tr><td><code>?fade=30</code></td><td>30초 지난 줄 사라짐 (0 = 안 사라짐)</td></tr>
+   <tr><td><code>?style=a</code></td><td>모양: basic · a · b · c</td></tr>
+   <tr><td><code>?mode=chzzk</code></td><td>mixed · chzzk · youtube</td></tr>
+   <tr><td><code>?font=120</code></td><td>글자 크기 %</td></tr>
+   <tr><td><code>?bg=60</code> <code>?op=90</code></td><td>상자 배경 / 전체 불투명도 %</td></tr>
+   <tr><td><code>?badge=0</code> <code>?nick=platform</code></td><td>배지 숨김 / 닉네임 플랫폼 색</td></tr>
+  </table>
+  <p class="note">여러 개는 &amp;로 이어요. 예: <code id="obsex">…/obs?lines=10&amp;style=a&amp;mode=chzzk</code></p>
+ </div>
+</section>
 </main>
 <footer><span>창을 닫아도 트레이에서 계속 실행돼요</span><span id="upd">새 버전 확인 중…</span></footer>
 <script>
@@ -3625,7 +4016,34 @@ function render(){ const c=state.cfg;
  sel.value=c.preset_hk_mod; $('preset_hotkeys').classList.toggle('on',!!c.preset_hotkeys);
  const pe=state.perr||[]; if(pe.length) setMsg('kmsg','이 프리셋 단축키는 다른 프로그램이 쓰고 있어요: '+pe.map(d=>c.preset_hk_mod+'+'+d).join(', '),false);
  renderPresets(); renderRecent(); if(live) renderLive(live); if(stat) renderSt(stat);
+ renderObs(c);
 }
+// ---- 방송 송출
+function renderObs(c){ $('obs_enabled').classList.toggle('on',!!c.obs_enabled);
+ if(document.activeElement!==$('obs_port')) $('obs_port').value=c.obs_port;
+ document.querySelectorAll('#obsstseg button').forEach(b=>b.classList.toggle('on',b.dataset.st===c.obs_style));
+ document.querySelectorAll('#obsvseg button').forEach(b=>b.classList.toggle('on',b.dataset.v===c.obs_view));
+ $('obs_lines').value=c.obs_lines; $('v_obs_lines').textContent=c.obs_lines+'줄';
+ $('obs_fade').classList.toggle('on',!!c.obs_fade); $('ofdrow').style.opacity=c.obs_fade?1:.45; if(document.activeElement!==$('obs_fade_sec')) $('obs_fade_sec').value=c.obs_fade_sec; }
+function renderObsSt(o){ const e=$('obsst');
+ if(o.on){ e.textContent='● 켜짐 · '+o.url; e.className='c-ok'; $('obscl').textContent = o.clients ? '· 보고 있는 화면 '+o.clients+'개' : '· 아직 연결된 화면 없음'; }
+ else if(o.err){ e.textContent='▲ '+o.err; e.className='c-warn'; $('obscl').textContent=''; }
+ else { e.textContent='○ 꺼짐'; e.className='c-mut'; $('obscl').textContent=''; }
+ $('obsurl').value=o.url; $('obsex').textContent=o.url+'?lines=10&style=a&mode=chzzk';
+ $('obscopy').disabled=$('obsopen').disabled=!o.on; }
+async function obsSet(k,v){ const r=await api().obs_set(k,v); if(r){ state.cfg[k]=r.v; renderObs(state.cfg); renderObsSt(r.st);
+  if(k==='obs_enabled'||k==='obs_port') setMsg('obsmsg', r.st.err ? '' : (r.st.on ? '켰어요. 주소를 복사해서 OBS 브라우저 소스에 넣으세요.' : '껐어요.'), r.st.err ? null : true); } return r; }
+async function obsCopy(){ const r=await api().obs_copy(); setMsg('obsmsg', r.ok ? '복사했어요: '+r.url : '복사하지 못했어요. 주소를 직접 선택해서 복사해 주세요.', r.ok); }
+async function obsOpen(demo){ const on=await api().obs_open(demo); if(!on) setMsg('obsmsg','먼저 송출을 켜 주세요.',false); }
+$('obs_enabled').onclick=()=>obsSet('obs_enabled', !state.cfg.obs_enabled);
+$('obs_fade').onclick=()=>obsSet('obs_fade', !state.cfg.obs_fade);
+$('obs_port').addEventListener('change', e=>obsSet('obs_port', e.target.value));
+$('obs_port').addEventListener('keydown', e=>{ if(e.key==='Enter') e.target.blur(); });
+$('obs_fade_sec').addEventListener('change', e=>obsSet('obs_fade_sec', e.target.value));
+$('obs_lines').addEventListener('input', e=>{ $('v_obs_lines').textContent=e.target.value+'줄'; });
+$('obs_lines').addEventListener('change', e=>obsSet('obs_lines', e.target.value));
+document.querySelectorAll('#obsstseg button').forEach(b=>b.onclick=()=>obsSet('obs_style', b.dataset.st));
+document.querySelectorAll('#obsvseg button').forEach(b=>b.onclick=()=>obsSet('obs_view', b.dataset.v));
 // ---- 상태 (머리 카드 / 연결 해제 버튼 / 계정 / 아래 줄)
 function connText(s){
  if(!s.enabled) return ['○ 연결 해제됨','c-mut'];
@@ -3652,6 +4070,7 @@ function renderSt(S){ stat=S;
   else if(v===false){ at.textContent='▲ 로그인하면 채팅을 보낼 수 있어요'; at.className='c-warn'; box.classList.add('warnb'); }
   else { at.textContent='… 확인 중'; at.className='c-mut'; box.classList.remove('warnb'); }
  }
+ if(S.obs) renderObsSt(S.obs);
  $('tgl').textContent = (S.vis ? '오버레이 숨기기' : '오버레이 보이기')+' · '+S.hk;
  const u=S.upd||{}, ue=$('upd');
  if(u.state==='new'){ ue.innerHTML=''; ue.appendChild(el('span','new','새 버전 v'+u.ver+' 나왔어요 ')); const a=el('a',null,'다운로드 페이지 열기'); a.onclick=()=>api().open_release(); ue.appendChild(a); }
