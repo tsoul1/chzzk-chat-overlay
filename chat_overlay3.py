@@ -35,7 +35,7 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
-APP_VERSION = "3.6.1"
+APP_VERSION = "3.7.0"
 REPO = "tsoul1/chzzk-chat-overlay"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
@@ -74,6 +74,17 @@ DEFAULTS = {
     "obs_opacity": 100,      # 송출 화면 불투명도 (오버레이 불투명도와 따로)
     "obs_align": "left",     # 가로 정렬: left / center / right
     "obs_valign": "bottom",  # 쌓는 방향: bottom(아래부터) / top(위부터)
+    # 후원 / 슈퍼챗 강조
+    "don_hl": True,          # 후원·슈퍼챗·멤버십 줄을 색 띠로 강조하고 잠깐 고정
+    "don_min": 0,            # 이 금액(원) 이상만 강조 (외화는 대략 원으로 바꿔서 비교)
+    "don_hold": 30,          # 강조된 줄은 이 시간(초) 동안 줄 수에 밀려 지워지지 않음 (최대 3줄)
+    # 필터
+    "kw_self": True,         # 내 닉네임이 들어간 채팅 강조 (로그인한 계정 닉네임, 저장 안 함)
+    "kw_words": [],          # 강조 단어
+    "bl_words": [],          # 이 단어가 들어간 채팅 숨김
+    "bl_users": [],          # 숨길 사람 [{p, u, n}] (u = 플랫폼 고유값, 없으면 닉네임으로)
+    "bl_cmd": False,         # !로 시작하는 명령어 채팅 숨김
+    "bl_bots": ["Nightbot", "StreamElements", "Streamlabs", "Moobot", "Fossabot"],   # 봇 닉네임 (숨김)
     "edge_ua_login": False,  # 구글 로그인이 막힐 때 Edge 표준 식별자로 로그인
     "presets": [],           # [{name, cz, yt, czn, ytn}] 즐겨찾기
     "recent": [],            # 최근 본 방송 (최대 10개)
@@ -326,7 +337,77 @@ def load_config():
                   for x in lst if isinstance(x, dict) and (x.get("cz") or x.get("yt"))][:n]
     for x in cfg["presets"]:
         x["name"] = x["name"][:40] or "프리셋"
+    for k, lo, hi in (("don_min", 0, 10000000), ("don_hold", 5, 300)):
+        try:
+            cfg[k] = max(lo, min(hi, int(cfg.get(k, DEFAULTS[k]))))
+        except (TypeError, ValueError):
+            cfg[k] = DEFAULTS[k]
+    for k in ("don_hl", "kw_self", "bl_cmd"):
+        cfg[k] = bool(cfg.get(k, DEFAULTS[k]))
+    for k in ("kw_words", "bl_words", "bl_bots"):
+        cfg[k] = clean_words(cfg.get(k, DEFAULTS[k]))
+    cfg["bl_users"] = clean_users(cfg.get("bl_users"))
     return cfg
+
+
+def clean_words(lst, n=200):
+    out, seen = [], set()
+    for w in lst if isinstance(lst, list) else []:
+        w = re.sub(r"\s+", " ", str(w or "")).strip()[:40]
+        if w and w.lower() not in seen:
+            seen.add(w.lower())
+            out.append(w)
+    return out[:n]
+
+
+def clean_users(lst, n=500):
+    out, seen = [], set()
+    for x in lst if isinstance(lst, list) else []:
+        if not isinstance(x, dict) or x.get("p") not in ("cz", "yt"):
+            continue
+        d = {"p": x["p"], "u": str(x.get("u") or "")[:80], "n": str(x.get("n") or "")[:60].strip()}
+        key = (d["p"], d["u"] or "n:" + d["n"].lower())
+        if (d["u"] or d["n"]) and key not in seen:
+            seen.add(key)
+            out.append(d)
+    return out[:n]
+
+
+# 외화 슈퍼챗을 '대략 몇 원'으로 (최소 금액 비교용. 정확할 필요 없음)
+FX_KRW = [("NT$", 43), ("HK$", 175), ("CA$", 1000), ("A$", 900), ("NZ$", 830), ("R$", 250), ("MX$", 75), ("US$", 1400),
+          ("CHF", 1550), ("SEK", 130), ("NOK", 130), ("DKK", 200), ("PLN", 350), ("CZK", 60), ("HUF", 3.8), ("TRY", 40),
+          ("INR", 17), ("IDR", 0.09), ("PHP", 24), ("THB", 40), ("MYR", 300), ("SGD", 1050), ("VND", 0.055), ("RUB", 15),
+          ("₩", 1), ("원", 1), ("KRW", 1), ("$", 1400), ("USD", 1400), ("¥", 9.3), ("JPY", 9.3), ("円", 9.3), ("€", 1500),
+          ("EUR", 1500), ("£", 1750), ("GBP", 1750), ("₱", 24), ("₹", 17), ("₫", 0.055), ("₽", 15), ("฿", 40), ("₺", 40)]
+
+
+def amount_krw(text):
+    """'₩10,000' / '$5.00' / '¥500' / 'NT$100' -> 대략 원. 모르면 숫자 그대로."""
+    t = str(text or "").replace("\u00a0", " ")
+    m = re.search(r"\d[\d,.\s]*", t)
+    if not m:
+        return 0
+    num = re.sub(r"[\s,]", "", m.group(0))
+    if num.count(".") > 1:
+        num = num.replace(".", "")
+    try:
+        v = float(num)
+    except ValueError:
+        return 0
+    up = t.upper()
+    for sym, rate in FX_KRW:
+        if sym.upper() in up:
+            return int(v * rate)
+    return int(v)
+
+
+# 후원 금액(원) -> 강조 띠 색 (치지직. 유튜브는 유튜브가 준 슈퍼챗 등급 색을 씀)
+def tier_color(krw):
+    for lim, col in ((100000, "#E62117"), (50000, "#E91E63"), (20000, "#F57C00"), (10000, "#FFB300"),
+                     (5000, "#1DE9B6"), (2000, "#00B8D4"), (1, "#1E88E5")):
+        if krw >= lim:
+            return col
+    return "#FFC107"
 
 
 _cfg_lock = threading.Lock()
@@ -756,6 +837,15 @@ SOURCE_JS = r"""
   if (window.__src) { window.__src.N = N; return 'again'; }
   const S = window.__src = {P: P, N: N, seen: new WeakSet(), ids: new Set(), started: false, q: [], logged: null, ok: null};
   const api = () => (window.pywebview && window.pywebview.api) || null;
+  // 이모티콘 주소: 늦게 불러오는 이미지(data-src / srcset)도. https 주소만 (data:·blob:은 글자(alt)로)
+  S.imgSrc = function(c) {
+    const cand = [c.currentSrc, c.getAttribute('src'), c.dataset && (c.dataset.src || c.dataset.original || c.dataset.lazySrc)];
+    const ss = c.getAttribute('srcset') || c.getAttribute('data-srcset') || '';
+    if (ss) { const l = ss.split(',').map(x => x.trim().split(/\s+/)[0]).filter(Boolean); if (l.length) cand.push(l[l.length - 1]); }
+    for (let s of cand) { if (!s) continue; if (s.startsWith('//')) s = 'https:' + s; if (/^https:\/\//.test(s)) return s; }
+    return '';
+  };
+  const hex = n => { n = Number(n); return isFinite(n) && n ? '#' + ((n >>> 0) & 0xffffff).toString(16).padStart(6, '0') : ''; };
   function parts(el) {
     const out = [];
     (function walk(n) {
@@ -763,9 +853,9 @@ SOURCE_JS = r"""
         if (c.nodeType === 3) { if (c.nodeValue) out.push(c.nodeValue); }
         else if (c.nodeType === 1) {
           if (c.tagName === 'IMG') {
-            const s = c.currentSrc || c.src || '';
-            if (/^https:\/\//.test(s)) out.push({i: s, a: c.alt || ''}); else if (c.alt) out.push(c.alt);
-          } else if (!/^(STYLE|SCRIPT|BUTTON)$/.test(c.tagName)) walk(c);
+            const s = S.imgSrc(c);
+            if (s) out.push({i: s, a: c.alt || c.getAttribute('shared-tooltip-text') || ''}); else if (c.alt) out.push(c.alt);
+          } else if (!/^(STYLE|SCRIPT)$/.test(c.tagName) && (c.tagName !== 'BUTTON' || c.querySelector('img'))) walk(c);   // 치지직 이모티콘은 버튼 안 IMG
         }
       }
     })(el);
@@ -773,7 +863,10 @@ SOURCE_JS = r"""
   }
   const txt = ps => ps.map(x => typeof x === 'string' ? x : '').join('').trim();
   if (P === 'cz') {
-    S.items = () => [...document.querySelectorAll('[class*="_chatting_message_"]')].reverse();   // column-reverse: DOM 맨 앞이 최신
+    // 일반 채팅 + 후원 줄(닉네임에 _is_donation_ 이 붙은 상자). column-reverse: DOM 맨 앞이 최신
+    S.items = () => [...document.querySelectorAll('[class*="_chatting_message_"], [class*="_is_donation_"]')]
+      .map(e => /_is_donation_/.test(e.className) ? ((e.closest('[class*="_item_"]') || {}).firstElementChild || null) : e)
+      .filter((e, i, a) => e && a.indexOf(e) === i).reverse();
     // 치지직 메시지 원본(React props의 chatMessage): user(아이디 해시) + time(서버 시각, ms) = 바뀌지 않는 고유 번호
     S.cm = el => {
       try {
@@ -791,7 +884,38 @@ SOURCE_JS = r"""
       return {id: id.slice(0, 120), t: t, u: String(m.user || '').slice(0, 80)};
     };
     S.key = el => S.meta(el).id || null;
+    // 후원(type 10) 등 일반 채팅이 아닌 줄: 화면 모양 대신 원본 데이터(chatMessage)에서 읽음
+    //   extras.payAmount(치즈 = 원), donationType(CHAT/VIDEO/MISSION…), extras.emojis({id: 이미지 주소}), profile.nickname
+    S.special = (el, cm) => {
+      const ex = (cm.extras && typeof cm.extras === 'object') ? cm.extras : (() => { try { return JSON.parse(cm.originalExtras || cm.extras || '{}'); } catch (e) { return {}; } })();
+      const prof = (cm.profile && typeof cm.profile === 'object') ? cm.profile : {};
+      const n = String(prof.nickname || ex.nickname || (ex.isAnonymous ? '익명의 후원자' : '') || '').trim();
+      const emo = ex.emojis || {}, p = [];
+      String(cm.content || cm.msg || '').split(/(\{:[^:{}]+:\})/).forEach(s => {
+        const m = /^\{:([^:{}]+):\}$/.exec(s);
+        if (m && emo[m[1]] && /^https:\/\//.test(emo[m[1]])) p.push({i: emo[m[1]], a: m[1]}); else if (s) p.push(s);
+      });
+      const amt = +ex.payAmount || 0;
+      let x = '', a = '';
+      if (amt > 0 || cm.type === 10) {
+        x = 'don';
+        const kind = {VIDEO: '영상', MISSION: '미션', MISSION_PARTICIPATION: '미션'}[String(ex.donationType || '').toUpperCase()] || '';
+        a = (amt ? amt.toLocaleString('ko-KR') + '치즈' : '후원') + (kind ? ' · ' + kind : '');
+      } else if (ex.month || ex.tierName || ex.tierNo) {
+        x = 'sub';
+        if (!p.length) p.push((ex.month ? ex.month + '개월 ' : '') + '구독');
+      } else return null;                 // 모르는 종류는 건너뜀 (시스템 알림 등)
+      if (!n || (!p.length && !a)) return null;
+      const mt = S.meta(el);
+      const col = cm.displayNicknameColor && cm.displayNicknameColor.dark;
+      return {n: n, c: /^#[0-9a-f]{6}$/i.test(col || '') ? col : '', p: p, a: a, x: x, id: mt.id, t: mt.t, u: ex.isAnonymous ? '' : mt.u};
+    };
     S.extract = el => {
+      const cm0 = S.cm(el);
+      if (cm0 && cm0.type !== undefined && cm0.type !== 1 && !/_chatting_message_/.test(el.className)) {
+        const r = S.special(el, cm0);
+        return r || {skip: true};
+      }
       const nk = el.querySelector('[class*="_nickname_"] [class*="_text_"]') || el.querySelector('[class*="_nickname_"]');
       const ce = el.querySelector('[class*="_nickname_"][style*="color"]');
       const te = [...el.children].find(c => /_text_/.test(c.className));
@@ -812,24 +936,39 @@ SOURCE_JS = r"""
     S.key = el => el.id || ((S.data(el) || {}).id) || null;
     S.extract = el => {
       const tag = el.tagName;
-      if (!/TEXT-MESSAGE|PAID-MESSAGE|PAID-STICKER|MEMBERSHIP-ITEM/.test(tag)) return {skip: true};
+      const gift = /SPONSORSHIPS-GIFT-PURCHASE/.test(tag);
+      if (!/TEXT-MESSAGE|PAID-MESSAGE|PAID-STICKER|MEMBERSHIP-ITEM/.test(tag) && !gift) return {skip: true};
       const ne = el.querySelector('#author-name');
       const me = el.querySelector('#message');
       const amt = el.querySelector('#purchase-amount, #purchase-amount-chip');
       const p = me ? parts(me) : [];
       const a = amt ? amt.textContent.trim() : '';
-      if (/MEMBERSHIP/.test(tag) && !p.length) { const h = el.querySelector('#header-subtext'); if (h) p.push(h.textContent.trim()); }
-      if (!ne || (!p.length && !a)) return null;
-      const t = el.getAttribute('author-type') || '';
       const d = S.data(el) || {};
+      // 슈퍼챗 / 슈퍼 스티커 / 멤버십: x = 종류, bc = 유튜브가 정한 등급 색
+      let x = '', bc = '';
+      if (/PAID-MESSAGE/.test(tag)) { x = 'don'; bc = hex(d.bodyBackgroundColor) || hex(d.headerBackgroundColor); }
+      else if (/PAID-STICKER/.test(tag)) {
+        x = 'stk'; bc = hex(d.backgroundColor) || hex(d.moneyChipBackgroundColor);
+        const si = el.querySelector('#sticker img, #sticker-container img, yt-img-shadow#sticker img');
+        const s = si ? S.imgSrc(si) : '';
+        if (s) p.push({i: s, a: si.alt || '', z: 'stk'});
+      } else if (/MEMBERSHIP/.test(tag) || gift) {
+        x = 'mem'; bc = '#0F9D58';
+        if (!p.length) { const h = el.querySelector('#header-subtext, #primary-text'); if (h && h.textContent.trim()) p.push(h.textContent.trim()); }
+      }
+      if (!ne || (!p.length && !a && !x)) return null;
+      const t = el.getAttribute('author-type') || '';
       const us = +d.timestampUsec || 0;
-      return {n: ne.textContent.trim(), c: t === 'owner' ? '#ffd600' : t === 'moderator' ? '#5e84f1' : t === 'member' ? '#2ba640' : '', p: p, a: a,
+      return {n: ne.textContent.trim(), c: t === 'owner' ? '#ffd600' : t === 'moderator' ? '#5e84f1' : t === 'member' ? '#2ba640' : '', p: p, a: a, x: x, bc: bc,
               id: String(d.id || el.id || '').slice(0, 120), t: us ? Math.floor(us / 1000) : 0,
               u: String(d.authorExternalChannelId || '').slice(0, 80)};
     };
     S.input = () => document.querySelector('yt-live-chat-text-input-field-renderer #input[contenteditable]')
                  || document.querySelector('yt-live-chat-message-input-renderer #input[contenteditable]');
     S.isLogged = () => !!S.input();
+    // 내 닉네임 (입력창 위에 보이는 내 이름) — '내 닉네임 강조'용
+    S.me = () => { const e = document.querySelector('yt-live-chat-message-input-renderer #author-name, yt-live-chat-message-input-renderer #author-name-chip');
+      return e ? e.textContent.trim().slice(0, 60) : ''; };
     S.sendBtn = () => document.querySelector('yt-live-chat-message-input-renderer #send-button button')
                    || document.querySelector('#send-button button');
     // '인기 채팅' -> '실시간 채팅'(전체)으로 바꾸기
@@ -866,7 +1005,16 @@ SOURCE_JS = r"""
   };
   S.status = function() {
     const logged = S.isLogged(), ok = S.items().length > 0 || !!S.input() || !!document.querySelector('textarea, yt-live-chat-item-list-renderer');
-    if (logged !== S.logged || ok !== S.ok) { S.logged = logged; S.ok = ok; try { api().status({logged: logged, ok: ok}); } catch (e) {} }
+    let me = S.myName || '';
+    if (logged && P === 'yt') me = S.me();
+    if (logged && P === 'cz' && !S.myName && !S.meBusy && Date.now() - (S.meT || 0) > 60000) {   // 내 네이버(치지직) 닉네임
+      S.meBusy = true; S.meT = Date.now();
+      fetch('https://comm-api.game.naver.com/nng_main/v1/user/getUserStatus', {credentials: 'include'})
+        .then(r => r.json()).then(j => { const n = j && j.content && j.content.nickname; if (n) S.myName = String(n).slice(0, 60); })
+        .catch(() => {}).finally(() => { S.meBusy = false; });
+    }
+    if (!logged) me = '';
+    if (logged !== S.logged || ok !== S.ok || me !== S.meSent) { S.logged = logged; S.ok = ok; S.meSent = me; try { api().status({logged: logged, ok: ok, me: me}); } catch (e) {} }
   };
   // ---- 보내기 (프로그램이 차례로 부름)
   S.getVal = () => { const e = S.input(); return e ? (e.tagName === 'TEXTAREA' ? e.value : e.innerText) : null; };
@@ -1133,8 +1281,8 @@ class Backdrop(threading.Thread):
         ov = a.hwnd
         with self.lock:
             want = self.want
-        if not (ov and user32.IsWindowVisible(ov) and a.mode != "edit" and want and want[2]
-                and a.cfg.get("chat_style", "basic") != "basic"):
+        # 기본 모양은 상자가 없지만 후원/강조 줄은 물든 상자를 그림 (상자 목록이 비면 숨김)
+        if not (ov and user32.IsWindowVisible(ov) and a.mode != "edit" and want and want[2]):
             return self._hide()
         r = wintypes.RECT()
         user32.GetWindowRect(ov, ctypes.byref(r))
@@ -1258,6 +1406,22 @@ html.nc-user.st-b .ln:not(.sys)[data-s] .nk{text-shadow:-1px -1px 0 #000,1px -1p
 html.cssbg.st-a .ln:not(.sys){background:rgba(12,14,18,calc(.74 * var(--bgo)))}
 html.cssbg.st-b .ln:not(.sys) .bd{background:rgba(248,249,250,calc(.92 * var(--bgo)))}
 html.cssbg.st-c .ln:not(.sys){background:rgba(12,14,18,calc(.62 * var(--bgo)))}
+/* 후원·슈퍼챗 강조(.pin): 왼쪽 색 띠(--bc) + 금액 칩 + 살짝 물든 배경. 강조 단어(.hl): 노란 테두리 */
+.ln img.stk{height:3.4em;vertical-align:middle}
+.xl{display:inline-block;font-size:.8em;line-height:1.45;padding:0 .45em;margin-right:.4em;border-radius:.35em;background:#0F9D58;color:#fff;text-shadow:none;vertical-align:.05em}
+.ln.pin:not(.sys){border-left:calc(4px * var(--fs)) solid var(--bc);padding-left:calc(8px * var(--fs));border-radius:3px 8px 8px 3px}
+.ln.pin .amt{display:inline-block;background:var(--bc);color:var(--bct);text-shadow:none;padding:0 .45em;border-radius:.35em;line-height:1.45;font-size:.92em}
+.ln.hl:not(.sys){box-shadow:inset 0 0 0 calc(2px * var(--fs)) #FFD54A;border-radius:8px;padding-right:calc(6px * var(--fs))}
+.ln.hl:not(.pin):not(.sys){padding-left:calc(6px * var(--fs))}
+html.st-c .ln.pin:not(.sys){border-color:var(--bc);border-width:calc(2px * var(--fs))}html.st-c .ln.hl:not(.sys){border-color:#FFD54A;box-shadow:none}
+html.st-b .ln.pin:not(.sys),html.st-b .ln.hl:not(.sys){border-left:0;box-shadow:none;padding-left:0;padding-right:0}
+html.st-b .ln.pin:not(.sys) .bd{border-left:calc(4px * var(--fs)) solid var(--bc)}
+html.st-b .ln.hl:not(.sys) .bd{box-shadow:inset 0 0 0 calc(2px * var(--fs)) #FFD54A}
+html.st-b .ln.pin:not(.sys) .bd .amt{color:var(--bct)}
+html.cssbg .ln.pin:not(.sys),html.cssbg .ln.hl:not(.sys){background:rgba(var(--tdk),calc(.78 * var(--bgx)))}
+html.cssbg.st-b .ln.pin:not(.sys),html.cssbg.st-b .ln.hl:not(.sys){background:none}
+html.cssbg.st-b .ln.pin:not(.sys) .bd,html.cssbg.st-b .ln.hl:not(.sys) .bd{background:rgba(var(--tlt),calc(.92 * var(--bgo)))}
+html{--bgx:max(var(--bgo),.6)}
 #inbox{display:none;position:absolute;left:4px;right:4px;bottom:4px;background:rgba(0,0,0,.82);border-radius:8px;padding:6px 8px 4px;border:2px solid #00c896}
 #inbox.yt{border-color:#ff2b2b}
 #tgt{font:bold 12px 'Malgun Gothic',sans-serif;color:#00e0a8;margin-bottom:3px}#inbox.yt #tgt{color:#ff6b6b}
@@ -1287,22 +1451,37 @@ const pane={cz:document.getElementById('pcz'), yt:document.getElementById('pyt')
 const ov=window.ov={mode:'view', target:'cz', max:15, fair:true, view:'mix', lastAt:{cz:0,yt:0}};
 H.classList.add('v-mix');
 const api=()=>window.pywebview&&window.pywebview.api;
+var PIN_HOLD=30000;
 function hue(s){let h=0;for(const ch of s)h=(h*31+ch.charCodeAt(0))>>>0;return 'hsl('+(h%360)+',75%,72%)';}
 // 사람마다 고정 색: 플랫폼 + 사용자 고유값(없으면 닉네임)을 FNV-1a로 해시 → 어두운 배경에서 잘 보이는 10색 중 하나 (다시 켜도 같은 색)
 const UPAL=['#FFB86B','#7CC7FF','#C9A7FF','#FFD95A','#FF8FC7','#8CE99A','#6EE7E7','#FFA3A3','#B8E0FF','#E6C79C'];
 function ucol(m){ const s=m.s+':'+(m.u||m.n||''); let h=0x811c9dc5; for(let i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=Math.imul(h,0x01000193)>>>0; } return UPAL[h%UPAL.length]; }
+// 후원 강조 색: 띠 색(bc) → 칩 글자색(밝기로 검정/흰색), 어두운 상자용 물든 색, 밝은 말풍선용 물든 색
+function rgbOf(h){ const m=/^#([0-9a-f]{6})$/i.exec(h||''); if(!m) return null; const n=parseInt(m[1],16); return [n>>16&255,n>>8&255,n&255]; }
+function mixc(a,b,t){ return a.map((v,i)=>Math.round(v*t+b[i]*(1-t))); }
+function tintVars(d,bc){ const c=rgbOf(bc)||[255,193,7];
+  const lum=(.299*c[0]+.587*c[1]+.114*c[2]); d.style.setProperty('--bc','rgb('+c.join(',')+')'); d.style.setProperty('--bct',lum>150?'#111':'#fff');
+  d.style.setProperty('--tdk',mixc(c,[12,14,18],.32).join(',')); d.style.setProperty('--tlt',mixc(c,[248,249,250],.22).join(',')); d._tdk=mixc(c,[12,14,18],.32); d._tlt=mixc(c,[248,249,250],.22); }
+// 강조 고정: 최근 강조 줄 3개까지만 줄 수 정리에서 빼 줌 (PIN_HOLD 동안)
+function pinActive(e,now){ return +e.dataset.pu>(now||Date.now()); }
+function exemptSet(el){ const now=Date.now(); return new Set([...el.children].filter(c=>pinActive(c,now)).slice(-3)); }
+function victim(el,pick){ const ex=exemptSet(el); for(const c of el.children){ if(!ex.has(c) && (!pick||pick(c))) return c; } for(const c of el.children){ if(!ex.has(c)) return c; } return el.firstElementChild; }
 function line(m){
   const d=document.createElement('div'); d.className='ln'+(m.s==='sys'?' sys':''); d.dataset.s=m.s; if(m.k) d.dataset.k=m.k; d.dataset.t=Date.now();
+  if(m.s!=='sys'){ if(m.pin){ d.classList.add('pin'); d.dataset.pu=Date.now()+PIN_HOLD; tintVars(d,m.bc); } else if(m.hl) tintVars(d,'#FFD54A');
+    if(m.hl) d.classList.add('hl'); if(m.x) d.dataset.x=m.x; }
   // .hd = [점][배지][닉네임], .bd = [후원 금액][글]  (기본 모양에선 그냥 한 줄로 이어짐, B 모양에선 닉네임 줄 + 말풍선)
   const hd=document.createElement('span'); hd.className='hd'; d.appendChild(hd);
   const bd=document.createElement('span'); bd.className='bd'; d.appendChild(bd);
   const dt=document.createElement('span'); dt.className='dt'; hd.appendChild(dt);
   const b=document.createElement('span'); b.className='b '+m.s; b.textContent=m.s==='cz'?'치':m.s==='yt'?'유':'알림'; if(m.s==='cz'||m.s==='yt') b.title=m.s==='cz'?'치지직':'유튜브'; hd.appendChild(b);
   if(m.n){const n=document.createElement('span'); n.className='nk'; n.textContent=m.n; n.style.color=m.c||hue(m.n); n.style.setProperty('--uc',ucol(m)); hd.appendChild(n);}
+  if(m.x==='mem'||m.x==='sub'){const a=document.createElement('span'); a.className='xl'; a.textContent=m.x==='mem'?'멤버십':'구독'; bd.appendChild(a);}
   if(m.a){const a=document.createElement('span'); a.className='amt'; a.textContent=m.a; bd.appendChild(a);}
   for(const p of (m.p||[])){
     if(typeof p==='string') bd.appendChild(document.createTextNode(p));
-    else if(p&&p.i&&/^https:\/\//.test(p.i)){const im=document.createElement('img'); im.src=p.i; im.alt=p.a||''; im.referrerPolicy='no-referrer'; bd.appendChild(im);}
+    else if(p&&p.i&&/^https:\/\//.test(p.i)){const im=document.createElement('img'); im.src=p.i; im.alt=p.a||''; im.referrerPolicy='no-referrer'; im.decoding='async'; if(p.z==='stk') im.className='stk';
+      im.onerror=()=>{ if(im.alt) im.replaceWith(document.createTextNode(im.alt)); else im.remove(); }; bd.appendChild(im);}
   }
   return d;
 }
@@ -1311,7 +1490,7 @@ ov.add=function(arr,fresh){ const now=Date.now();
   for(const m of arr){ if(m.s==='cz'||m.s==='yt'){ ov.lastAt[m.s]=now; pane[m.s].appendChild(line(m)); } list.appendChild(line(m)); }
   ov.trim(); if(fresh&&arr.length) ov.ahArm(); };
 // 유튜브가 내 채팅을 임시 줄 → 확정 줄로 바꿀 때: 새 줄을 더하지 않고 그 자리에서 바꿈
-ov.rep=function(oldk,m){ let n=0; for(const e of [...document.querySelectorAll('.ln[data-k]')]) if(e.dataset.k===oldk){ const nl=line(m); nl.dataset.t=e.dataset.t; e.replaceWith(nl); n++; } return n; };
+ov.rep=function(oldk,m){ let n=0; for(const e of [...document.querySelectorAll('.ln[data-k]')]) if(e.dataset.k===oldk){ const nl=line(m); nl.dataset.t=e.dataset.t; if(e.dataset.pu&&nl.dataset.pu) nl.dataset.pu=e.dataset.pu; e.replaceWith(nl); n++; } return n; };
 // 자동 숨김: 새 채팅이 ah.sec초 동안 없으면 글자를 서서히 숨김 (입력/조정 중엔 안 숨김)
 ov.ah={on:false,sec:15,t:null};
 ov.ahArm=function(){ clearTimeout(ov.ah.t); ov.ah.t=null; H.classList.remove('idle');
@@ -1321,12 +1500,12 @@ ov.toast=function(t,ms,warn){ const e=document.getElementById('toast'); e.textCo
 // 줄 수 넘치면 오래된 줄부터 지움. 혼합 보기 + 공평 분배: 최근(2분) 채팅이 있는 플랫폼은 최소 30% 줄을 남김
 function trimEl(el,max,fair){
   while(el.children.length>max){
-    let v=el.firstElementChild;
+    let pick=null;
     if(fair){ const now=Date.now(), cnt={}, minN=Math.ceil(max*0.3);
       for(const c of el.children) cnt[c.dataset.s]=(cnt[c.dataset.s]||0)+1;
       const keep=s=>(s==='cz'||s==='yt') && now-ov.lastAt[s]<120000 && cnt[s]<=minN;
-      for(const c of el.children){ if(!keep(c.dataset.s)){ v=c; break; } } }
-    v.remove();
+      pick=c=>!keep(c.dataset.s); }
+    victim(el,pick).remove();
   } }
 ov.trim=function(){ trimEl(list,ov.max,ov.fair); trimEl(pane.cz,ov.max,false); trimEl(pane.yt,ov.max,false); };
 ov.sys=function(text,ms){ const ds=[list,pane.cz,pane.yt].map(el=>{ const d=line({s:'sys',p:[text]}); el.appendChild(d); return d; });
@@ -1336,7 +1515,7 @@ ov.dump=function(){ const t=el=>[...el.children].map(c=>(c.dataset.k||'-')+' | '
   return JSON.stringify({view:ov.view, cls:H.className, mix:t(list), cz:t(pane.cz), yt:t(pane.yt)}); };
 ov.cfg=function(c){ const on=!!c.auto_hide, sec=Math.max(5,Math.min(600,+c.auto_hide_sec||15));
   if(on!==ov.ah.on||sec!==ov.ah.sec){ ov.ah.on=on; ov.ah.sec=sec; ov.ahArm(); }
-  ov.fair=c.fair_share!==false; ov.setView(c.view_mode||'mix');
+  ov.fair=c.fair_share!==false; ov.setView(c.view_mode||'mix'); PIN_HOLD=Math.max(5,Math.min(300,+c.don_hold||30))*1000;
   ov.max=c.max_lines||15; H.style.setProperty('--op',c.opacity/100); H.style.setProperty('--fs',c.font_scale/100); H.classList.toggle('nobadge',!c.show_badge); H.classList.toggle('nc-user',c.nick_color!=='platform');
   // 채팅 모양 + 배경 불투명도 (상자 배경 = 기본 알파 × 배경 불투명도 × 불투명도(--op) × 사라지는 정도)
   const st=/^(basic|a|b|c)$/.test(c.chat_style)?c.chat_style:'basic'; ov.style=st; ov.bgo=Math.max(0,Math.min(100,+c.bg_opacity))/100;
@@ -1351,7 +1530,8 @@ ov.cfg=function(c){ const on=!!c.auto_hide, sec=Math.max(5,Math.min(600,+c.auto_
 ov.fd={on:false,sec:20};
 function shownPanes(){ return [list,pane.cz,pane.yt].filter(p=>getComputedStyle(p).display!=='none'); }
 ov.fadeTick=function(){ const now=Date.now(), act=ov.fd.on && ov.mode==='view', lim=ov.fd.sec*1000;
-  for(const e of document.querySelectorAll('.ln')){ const g=act && now-(+e.dataset.t||now)>lim; if(g!==e.classList.contains('gone')) e.classList.toggle('gone',g); }
+  if(document.querySelector('.ln[data-pu]')) ov.trim();   // 강조 고정이 끝난 줄은 줄 수에 맞게 정리
+  for(const e of document.querySelectorAll('.ln')){ const g=act && now-(+e.dataset.t||now)>lim && !pinActive(e,now); if(g!==e.classList.contains('gone')) e.classList.toggle('gone',g); }
   // 자동 숨김도 켜져 있으면: 보이는 줄이 모두 사라졌을 때 창(글자 전체)도 숨김. 새 채팅이 오면 ahArm()으로 다시 보임
   if(act && ov.ah.on && !H.classList.contains('idle')){ let n=0, g=0;
     for(const p of shownPanes()) for(const e of p.children){ n++; if(e.classList.contains('gone')) g++; }
@@ -1366,14 +1546,17 @@ function px(v){ return parseFloat(v)||0; }
 ov.bdTick=function(){ const out=[], st=ov.style, base=BD_BASE[st];
   if(base && st==='c'){ const lh=14*(+getComputedStyle(H).getPropertyValue('--fs')||1)*1.35;
     for(const e of document.querySelectorAll('.ln:not(.sys)')) if(e.offsetHeight) e.classList.toggle('wr', e.offsetHeight>lh*1.8+12); }
-  if(base && ov.bdOK && ov.mode!=='edit' && ov.bgo>0){
+  if(ov.bdOK && ov.mode!=='edit' && (ov.bgo>0 || document.querySelector('.ln.pin,.ln.hl'))){
     for(const p of shownPanes()){ const pr=p.getBoundingClientRect();
       for(const e of p.children){ if(e.classList.contains('sys')) continue;
+        const em=e._tdk&&(e.classList.contains('pin')||e.classList.contains('hl'));   // 강조 줄: 물든 색 상자 (기본 모양에서도)
+        const b0=base||(em?[12,14,18,.78]:null); if(!b0) continue;
         const bx=st==='b'?e.querySelector('.bd'):e; if(!bx) continue; const r=bx.getBoundingClientRect();
         if(!r.width||!r.height||r.bottom<=pr.top||r.top>=pr.bottom) continue;
-        const a=base[3]*ov.bgo*opChain(e); if(a<0.004) continue;
+        const a=(em&&st!=='b'?.78*Math.max(ov.bgo,.6):b0[3]*ov.bgo)*opChain(e); if(a<0.004) continue;
+        const rgb=em?(st==='b'?e._tlt:e._tdk):b0.slice(0,3);
         const cs=getComputedStyle(bx), m=Math.min(r.width,r.height)/2, rad=[cs.borderTopLeftRadius,cs.borderTopRightRadius,cs.borderBottomRightRadius,cs.borderBottomLeftRadius].map(v=>Math.min(px(v),m));
-        out.push([r.left,r.top,r.width,r.height].concat(rad,[pr.top,pr.bottom],base.slice(0,3),[a]).map(v=>Math.round(v*100)/100)); } } }
+        out.push([r.left,r.top,r.width,r.height].concat(rad,[pr.top,pr.bottom],rgb,[a]).map(v=>Math.round(v*100)/100)); } } }
   const sig=JSON.stringify(out)+innerWidth+'x'+innerHeight;
   if(sig!==ov.bdSig){ ov.bdSig=sig; try{ api().bd(innerWidth,innerHeight,out); }catch(e){ ov.bdSig=null; } } };
 setInterval(()=>ov.bdTick(),90);
@@ -1428,6 +1611,7 @@ html.sharp .b,html.sharp.st-b:not(.lowbg) .ln:not(.sys) .bd{text-shadow:none}
 html.sharp .ln{line-height:var(--lhpx)}html.sharp .ln.sys{line-height:var(--lhpx2)}
 </style></head><body><div id="list"></div><script>
 const H=document.documentElement, list=document.getElementById('list'), Q=new URLSearchParams(location.search);
+var PIN_HOLD=30000;
 __JS__
 // 프로그램 설정(S) + 주소 뒤 옵션(?lines=&fade=&style=&mode=&font=&bg=&op=&badge=&nick=&sharp=&align=&valign=)이 이김
 let S={style:'basic',view:'mix',lines:15,fade:0,opacity:100,font_scale:100,show_badge:true,nick_color:'user',bg_opacity:100,fair:true,sharp:true,align:'left',valign:'bottom'};
@@ -1448,7 +1632,7 @@ function eff(){ const c=Object.assign({},S); let v;
   const va=(Q.get('valign')||'').toLowerCase(); if(va==='top'||va==='bottom') c.valign=va;
   return c; }
 function applyCfg(){ C=eff();
-  H.style.setProperty('--op',C.opacity/100); H.style.setProperty('--fs',C.font_scale/100);
+  H.style.setProperty('--op',C.opacity/100); H.style.setProperty('--fs',C.font_scale/100); PIN_HOLD=Math.max(5,Math.min(300,+C.hold||30))*1000;
   H.classList.toggle('nobadge',!C.show_badge); H.classList.toggle('nc-user',C.nick_color!=='platform');
   const bgo=Math.max(0,Math.min(100,+C.bg_opacity))/100; H.style.setProperty('--bgo',isNaN(bgo)?1:bgo); H.classList.toggle('lowbg',.92*bgo<.5);
   for(const x of ['basic','a','b','c']) H.classList.toggle('st-'+x,x===C.style);
@@ -1458,15 +1642,15 @@ function applyCfg(){ C=eff();
   const fs=(+C.font_scale||100)/100; H.style.setProperty('--ow',(fs>=1.5?2:1)+'px'); H.style.setProperty('--lhpx',Math.round(14*fs*1.35)+'px'); H.style.setProperty('--lhpx2',Math.round(12*fs*1.35)+'px');
   render(); }
 const shown=m=>C.view==='mix'||m.s===C.view;
-function mk(m){ const d=line(m); d.dataset.t=m._t; return d; }
+function mk(m){ const d=line(m); d.dataset.t=m._t; if(d.dataset.pu) d.dataset.pu=m._t+PIN_HOLD; return d; }
 // 줄 수 넘치면 오래된 줄부터. 혼합 + 공평 분배: 최근 2분 채팅이 있는 플랫폼은 최소 30% 남김 (오버레이와 같은 규칙)
 function trim(){ const max=C.lines;
-  while(list.children.length>max){ let v=list.firstElementChild;
+  while(list.children.length>max){ let pick=null;
     if(C.view==='mix'&&C.fair){ const now=Date.now(), cnt={}, minN=Math.ceil(max*0.3);
       for(const c of list.children) cnt[c.dataset.s]=(cnt[c.dataset.s]||0)+1;
       const keep=s=>(s==='cz'||s==='yt')&&now-lastAt[s]<120000&&cnt[s]<=minN;
-      for(const c of list.children){ if(!keep(c.dataset.s)){ v=c; break; } } }
-    v.remove(); } }
+      pick=c=>!keep(c.dataset.s); }
+    victim(list,pick).remove(); } }
 function post(){ if(C.style==='c'){ const lh=14*(C.font_scale/100)*1.35;
     for(const e of list.children) if(e.offsetHeight) e.classList.toggle('wr', e.offsetHeight>lh*1.8+12); }
   // 위부터 쌓기: 화면 아래로 넘치면 새 줄이 잘리니 오래된 줄부터 뺌 (아래부터 쌓기는 위쪽이 잘려서 괜찮음)
@@ -1486,13 +1670,16 @@ function rep(oldk,m){ const i=all.findIndex(x=>x.k===oldk); m._t=i>=0?all[i]._t:
   for(const e of [...list.children]) if(e.dataset.k===oldk) e.replaceWith(mk(m));
   post(); }
 function fadeTick(){ const now=Date.now(), lim=C.fade*1000;
-  for(const e of list.children){ const g=C.fade>0 && now-(+e.dataset.t||now)>lim; if(g!==e.classList.contains('gone')) e.classList.toggle('gone',g); } }
+  if(list.querySelector('.ln[data-pu]')&&list.children.length>C.lines) trim();
+  for(const e of list.children){ const g=C.fade>0 && now-(+e.dataset.t||now)>lim && !pinActive(e,now); if(g!==e.classList.contains('gone')) e.classList.toggle('gone',g); } }
 setInterval(fadeTick,500);
 applyCfg();
 // ?demo=1 : 채팅 없이 모양/위치 맞춰 보기용 예시 줄 (이 화면에서만)
 if(Q.get('demo')==='1'){ const D=[['cz','하늘','u1','안녕하세요!'],['yt','별빛','u2','오늘 방송 재밌네요 ㅋㅋ'],['cz','도토리','u3','보스 잡자'],
-  ['yt','구름','u4','이 채팅은 예시예요. 실제 방송 채팅이 여기에 나와요.'],['cz','바람','u5','ㅋㅋㅋㅋ'],['yt','달님','u6','화이팅!']]; let n=0;
-  const one=()=>{ const d=D[n%D.length]; n++; add([{s:d[0],n:d[1],u:d[2],p:[d[3]],k:'demo:'+n}]); };
+  ['yt','구름','u4','이 채팅은 예시예요. 실제 방송 채팅이 여기에 나와요.'],['cz','바람','u5','ㅋㅋㅋㅋ'],['yt','달님','u6','화이팅!'],
+  ['cz','치즈','u7','후원 강조 예시예요!',{x:'don',a:'5,000치즈',pin:1,bc:'#1DE9B6'}],['yt','노을','u8','강조 단어가 들어간 채팅 예시',{hl:1}],
+  ['yt','파도','u9','슈퍼챗 예시',{x:'don',a:'₩10,000',pin:1,bc:'#FFCA28'}]]; let n=0;
+  const one=()=>{ const d=D[n%D.length]; n++; add([Object.assign({s:d[0],n:d[1],u:d[2],p:[d[3]],k:'demo:'+n},d[4]||{})]); };
   for(let i=0;i<4;i++) one(); setInterval(one,2500); }
 else (function connect(){ const es=new EventSource('/events');
   es.addEventListener('cfg',e=>{ try{ S=JSON.parse(e.data); applyCfg(); }catch(x){} });
@@ -1508,7 +1695,7 @@ else (function connect(){ const es=new EventSource('/events');
 class ObsServer:
     """방송 송출용 작은 웹 서버. 127.0.0.1에만 열고, 채팅 메시지 말고는 아무것도 내보내지 않음.
     GET /obs = 페이지, GET /events = 채팅 흐름(Server-Sent Events)."""
-    FIELDS = ("s", "n", "c", "a", "p", "k", "u")
+    FIELDS = ("s", "n", "c", "a", "p", "k", "u", "x", "bc", "hl", "pin")
 
     def __init__(self, app):
         self.app = app
@@ -1539,7 +1726,7 @@ class ObsServer:
         return {"style": st, "view": v, "lines": c["obs_lines"], "fade": c["obs_fade_sec"] if c["obs_fade"] else 0,
                 "opacity": c["obs_opacity"], "font_scale": c["font_scale"], "show_badge": bool(c["show_badge"]),
                 "nick_color": c["nick_color"], "bg_opacity": c["bg_opacity"], "fair": c.get("fair_share") is not False,
-                "sharp": bool(c["obs_sharp"]), "align": c["obs_align"], "valign": c["obs_valign"]}
+                "sharp": bool(c["obs_sharp"]), "align": c["obs_align"], "valign": c["obs_valign"], "hold": c["don_hold"]}
 
     def apply(self):
         """설정(켜기/포트)에 맞게 서버를 켜거나 끄거나 다시 엶."""
@@ -1849,8 +2036,14 @@ class SettingsApi:
             if value not in CHAT_STYLES:
                 return self._app.cfg[key]
             self._app.cfg[key] = value
-        elif key in ("show_badge", "edge_ua_login", "auto_hide", "fair_share", "fade_old"):
+        elif key in ("show_badge", "edge_ua_login", "auto_hide", "fair_share", "fade_old", "don_hl", "kw_self", "bl_cmd"):
             self._app.cfg[key] = bool(value)
+        elif key in ("don_min", "don_hold"):
+            lo, hi = {"don_min": (0, 10000000), "don_hold": (5, 300)}[key]
+            try:
+                self._app.cfg[key] = max(lo, min(hi, int(float(value))))
+            except (TypeError, ValueError):
+                return self._app.cfg[key]
         elif key in ("preset_hotkeys", "preset_hk_mod"):
             if key == "preset_hotkeys":
                 self._app.cfg[key] = bool(value)
@@ -1862,8 +2055,29 @@ class SettingsApi:
         else:
             return
         save_config(self._app.cfg)
+        self._app._flt_build()
         self._app.push_cfg()
         return self._app.cfg[key]
+
+    # ---- 필터
+    def filter_state(self):
+        c = self._app.cfg
+        d = self._app.filter_state()
+        d.update({k: c[k] for k in ("kw_words", "bl_words", "bl_bots", "bl_users")})
+        return d
+
+    def set_list(self, key, value):
+        if key not in ("kw_words", "bl_words", "bl_bots"):
+            return None
+        self._app.cfg[key] = clean_words(value if isinstance(value, list) else [])
+        save_config(self._app.cfg)
+        self._app._flt_build()
+        return self._app.cfg[key]
+
+    def block(self, plat, u, n, on=True):
+        if plat not in ("cz", "yt"):
+            return None
+        return self._app.block_user(plat, str(u or ""), str(n or ""), bool(on))
 
     # ---- 방송 송출 (OBS)
     def obs_state(self):
@@ -1991,6 +2205,11 @@ class App:
         self.render_log = collections.deque(maxlen=3000)
         self.decision_log = collections.deque(maxlen=6000)
         self.last_bug = None
+        # v3.7 필터: 내 닉네임(메모리에만), 최근 채팅한 사람(차단 목록에 넣기용, 최근 50명)
+        self.my_name = {"cz": "", "yt": ""}
+        self.senders = collections.OrderedDict()
+        self.flt_count = 0
+        self._flt_build()
 
         # 치지직 주소
         cz = normalize_chzzk(self.cfg.get("chzzk_input")) if self.cfg.get("cz_enabled") else ""
@@ -2241,7 +2460,8 @@ class App:
 
     def push_cfg(self):
         c = {k: self.cfg[k] for k in ("opacity", "max_lines", "font_scale", "show_badge", "auto_hide", "auto_hide_sec",
-                                      "view_mode", "fair_share", "chat_style", "bg_opacity", "fade_old", "fade_sec", "nick_color")}
+                                      "view_mode", "fair_share", "chat_style", "bg_opacity", "fade_old", "fade_sec", "nick_color",
+                                      "don_hold")}
         c["bd"] = bool(self.backdrop and self.backdrop.ok)
         self._ov_js("ov.cfg(" + json.dumps(c) + ")")
         self.obs.push_cfg()
@@ -2487,6 +2707,80 @@ class App:
         while len(d) > self.SEEN_MAX:
             d.popitem(last=False)
 
+    # ---------------- 필터 (차단 / 강조 / 후원 강조) — 여기 한 곳에서 걸러서 오버레이와 송출 화면이 똑같음
+    def _flt_build(self):
+        c = self.cfg
+        lw = lambda k: [w.lower() for w in c.get(k) or [] if w]
+        users_u, users_n = set(), set()
+        for x in c.get("bl_users") or []:
+            if x.get("u"):
+                users_u.add((x["p"], x["u"]))
+            elif x.get("n"):        # 고유값을 모를 때만 닉네임으로
+                users_n.add((x["p"], x["n"].lower()))
+        kw = lw("kw_words")
+        if c.get("kw_self"):
+            kw += [n.lower() for n in self.my_name.values() if len(n or "") >= 2]
+        self._flt = {"bw": lw("bl_words"), "bots": set(lw("bl_bots")), "uu": users_u, "un": users_n,
+                     "cmd": bool(c.get("bl_cmd")), "kw": kw, "don": bool(c.get("don_hl")), "min": int(c.get("don_min") or 0)}
+
+    def _filter(self, item):
+        """차단이면 이유(문자열), 아니면 None. 강조/후원 표시(hl, pin, bc, av)도 여기서 붙임."""
+        F = self._flt
+        p, n, u = item["s"], item["n"], item.get("u") or ""
+        nl = n.lower()
+        text = self._plain(item["p"])
+        tl = text.lower()
+        if u and (p, u) in F["uu"]:
+            return "차단한 사람"
+        if nl and (p, nl) in F["un"]:
+            return "차단한 사람(닉네임)"
+        if nl and nl in F["bots"]:
+            return "봇"
+        if F["cmd"] and text.startswith("!") and not item.get("x"):
+            return "명령어"
+        for w in F["bw"]:
+            if w in tl:
+                return "차단 단어"
+        if any(w and w in tl for w in F["kw"]):
+            item["hl"] = 1
+        x = item.get("x") or ""
+        if x:
+            av = 0
+            if item.get("a"):
+                av = amount_krw(item["a"]) if p == "yt" else int(re.sub(r"\D", "", item["a"]) or 0)
+            item["av"] = av
+            if not item.get("bc"):
+                item["bc"] = tier_color(av) if x in ("don", "stk") else "#0F9D58"
+            if F["don"] and (x in ("mem", "sub") or av >= F["min"]):
+                item["pin"] = 1
+        return None
+
+    def _sender_add(self, item):
+        if not item.get("n"):
+            return
+        key = (item["s"], item.get("u") or "n:" + item["n"].lower())
+        self.senders[key] = {"p": item["s"], "u": item.get("u") or "", "n": item["n"], "t": self._plain(item["p"])[:40],
+                             "at": time.time()}
+        self.senders.move_to_end(key)
+        while len(self.senders) > 50:
+            self.senders.popitem(last=False)
+
+    def filter_state(self):
+        blocked = {(x["p"], x["u"] or "n:" + x["n"].lower()) for x in self.cfg.get("bl_users") or []}
+        rec = [dict(v, b=(k in blocked or (v["p"], "n:" + v["n"].lower()) in blocked)) for k, v in reversed(self.senders.items())]
+        return {"recent": rec, "me": {p: bool(n) for p, n in self.my_name.items()},
+                "me_names": dict(self.my_name), "hidden": self.flt_count}
+
+    def block_user(self, p, u, n, on=True):
+        lst = [x for x in self.cfg.get("bl_users") or []
+               if not (x["p"] == p and ((u and x["u"] == u) or (not u and not x["u"] and x["n"].lower() == str(n).lower())))]
+        if on:
+            lst.append({"p": p, "u": u or "", "n": n or ""})
+        self.cfg["bl_users"] = clean_users(lst)
+        save_config(self.cfg)
+        self._flt_build()
+        return self.cfg["bl_users"]
+
     def on_msgs(self, p, msgs, init=False):
         self.wd[p]["msg_t"] = time.monotonic()
         now_w, now_m = time.time(), time.monotonic()
@@ -2499,6 +2793,12 @@ class App:
             item = {"s": p, "n": str(m.get("n", ""))[:60], "c": str(m.get("c", ""))[:40],
                     "a": str(m.get("a", ""))[:30], "p": m.get("p") or [],
                     "id": str(m.get("id") or "")[:120], "u": str(m.get("u") or "")[:80]}
+            x = str(m.get("x") or "")
+            if x in ("don", "stk", "mem", "sub"):
+                item["x"] = x
+                bc = str(m.get("bc") or "")
+                if re.fullmatch(r"#[0-9a-fA-F]{6}", bc):
+                    item["bc"] = bc
             try:
                 item["t"] = int(m.get("t") or 0)
             except (TypeError, ValueError):
@@ -2506,7 +2806,17 @@ class App:
             self.seq += 1
             item["k"] = f"{p}:{item['id']}" if item["id"] else f"{p}:x{self.seq}"
             self.raw_log[p].append({"at": round(now_w, 3), "init": bool(init), "id": item["id"], "t": item["t"],
-                                    "ta": m.get("ta"), "n": item["n"], "a": item["a"], "text": self._plain(item["p"])[:300]})
+                                    "ta": m.get("ta"), "n": item["n"], "a": item["a"], "x": item.get("x", ""),
+                                    "text": self._plain(item["p"])[:300]})
+            if not init or not (item["id"] and item["id"] in self.seen[p]):
+                self._sender_add(item)
+            why = self._filter(item)
+            if why:
+                if item["id"]:
+                    self._seen_add(p, item["id"])
+                self.flt_count += 1
+                self._decide(p, item, "hide", why)
+                continue
             if item["id"]:
                 if item["id"] in self.seen[p]:
                     self._decide(p, item, "drop", "이미 보여 준 번호" + (" (다시 불러옴)" if init else ""))
@@ -2531,6 +2841,9 @@ class App:
                         continue
                     self.own_lines[key] = (item["k"], now_w, tmp_like)
             self._decide(p, item, "show", "초기 줄" if init else "")
+            if item.get("x"):
+                log(f"{p}: 후원/특별 줄 x={item['x']} 금액={item.get('a') or '-'} 강조={'예' if item.get('pin') else '아니오'}"
+                    f" 이미지={sum(1 for z in item['p'] if isinstance(z, dict))}")
             out.append(item)
         for oldk, item in reps:
             self._emit_rep(oldk, item)
@@ -2707,7 +3020,9 @@ class App:
         if isinstance(st, dict):
             self.src_state[p]["logged"] = st.get("logged")
             self.src_state[p]["ok"] = st.get("ok")
-            log(f"{p}: 상태 {st}")
+            self.my_name[p] = str(st.get("me") or "")[:60]     # 내 닉네임 (강조용, 메모리에만)
+            self._flt_build()
+            log(f"{p}: 상태 logged={st.get('logged')} ok={st.get('ok')} me={'있음' if st.get('me') else '없음'}")
             if st.get("logged") is True:
                 self.set_acct(p, True)
             elif st.get("logged") is False and st.get("ok") and self.acct[p] is not False:
@@ -3841,6 +4156,16 @@ code{font-family:Consolas,monospace;font-size:11px;color:var(--tx);background:va
 table.qp{border-collapse:collapse;font-size:12px;color:var(--sub)}table.qp td{padding:3px 10px 3px 0;vertical-align:top}
 .box.bug{flex-direction:row;align-items:center;gap:12px}
 .bug .mid{flex:1;display:flex;flex-direction:column;gap:2px}.bug .mid b{font-size:13px;font-weight:500}.bug .mid span{font-size:11px;color:var(--mut)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{display:inline-flex;align-items:center;gap:4px;background:#23272F;border:1px solid var(--bd2);border-radius:999px;padding:2px 4px 2px 10px;font-size:12px;max-width:100%}
+.chip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chip button{background:transparent;border:0;color:var(--mut);width:20px;height:20px;border-radius:50%;padding:0;line-height:20px}
+.chip button:hover{background:#3a2020;color:var(--warn)}
+.chips .none{font-size:12px;color:var(--mut)}
+.it .tx{font-size:11px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.it.blk{opacity:.6}
+.donpv{display:flex;align-items:center;gap:8px;padding:6px 10px;border-left:4px solid #1DE9B6;border-radius:3px 8px 8px 3px;background:#16302b;font-weight:700;font-size:13px}
+.donpv em{font-style:normal;background:#1DE9B6;color:#111;border-radius:5px;padding:0 6px;font-size:12px}
 footer{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 18px;border-top:1px solid var(--bd);background:var(--hd);font-size:11px;color:var(--mut);flex:none}
 footer a{color:var(--ok);cursor:pointer;text-decoration:underline}
 footer .new{color:var(--amber);font-weight:700}
@@ -3861,6 +4186,7 @@ footer .new{color:var(--amber);font-weight:700}
  <button role="tab" data-t="quick">빠른 전환</button>
  <button role="tab" data-t="keys">단축키</button>
  <button role="tab" data-t="view">보기</button>
+ <button role="tab" data-t="filter">필터</button>
  <button role="tab" data-t="acct">계정</button>
  <button role="tab" data-t="obs">방송 송출</button>
 </nav>
@@ -3955,6 +4281,40 @@ footer .new{color:var(--amber);font-weight:700}
  </div>
  <p class="note">게임은 '창 전체화면(테두리 없는 창)' 모드여야 오버레이가 위에 보여요.</p>
 </section>
+<!-- 필터 (후원 강조 / 강조 단어 / 차단) -->
+<section class="pane" id="p-filter">
+ <div class="box">
+  <div class="swrow"><span class="t"><b>후원 · 슈퍼챗 강조</b><span>치지직 후원, 유튜브 슈퍼챗 · 슈퍼 스티커 · 멤버십을 색 띠로 강조하고 잠깐 고정해요 (오버레이 + 송출 화면).</span></span><button class="sw" id="don_hl" aria-label="후원 강조 켜기/끄기"></button></div>
+  <div class="donpv"><em>5,000원</em>후원 강조는 이렇게 보여요</div>
+  <div class="row" id="donrow" style="font-size:12px;color:var(--sub);flex-wrap:wrap">
+   <label for="don_min">최소 금액</label><input class="inp num" type="number" id="don_min" min="0" step="1000" style="width:96px"><span>원 이상</span>
+   <span style="width:14px"></span>
+   <label for="don_hold">고정 시간</label><input class="inp num" type="number" id="don_hold" min="5" max="300"><span>초 (5~300)</span>
+  </div>
+  <p class="note">고정 시간 동안은 채팅이 많아도 밀려 지워지지 않아요 (한 번에 최대 3줄). 외화 슈퍼챗은 대략 원으로 바꿔서 최소 금액과 비교해요. 멤버십은 금액과 상관없이 강조해요.</p>
+ </div>
+ <div class="box">
+  <h2>강조 단어 <span style="font-weight:400;color:var(--mut);font-size:12px">· 들어간 채팅을 노란 테두리로</span></h2>
+  <div class="swrow"><span class="t"><b>내 닉네임 자동 강조</b><span id="mehint">로그인한 계정 닉네임이 들어간 채팅을 강조해요 (닉네임은 저장하지 않아요).</span></span><button class="sw" id="kw_self" aria-label="내 닉네임 강조 켜기/끄기"></button></div>
+  <div class="chips" id="c_kw_words"></div>
+  <div class="row"><input class="inp" id="i_kw_words" maxlength="40" placeholder="단어 넣고 Enter (대소문자 구분 없음)" style="height:32px"><button class="btn sm" onclick="addWord('kw_words')">추가</button></div>
+ </div>
+ <div class="box">
+  <h2>숨기기 (차단)</h2>
+  <span class="lbl">이 단어가 들어간 채팅</span>
+  <div class="chips" id="c_bl_words"></div>
+  <div class="row"><input class="inp" id="i_bl_words" maxlength="40" placeholder="단어 넣고 Enter" style="height:32px"><button class="btn sm" onclick="addWord('bl_words')">추가</button></div>
+  <span class="lbl">봇 닉네임</span>
+  <div class="chips" id="c_bl_bots"></div>
+  <div class="row"><input class="inp" id="i_bl_bots" maxlength="40" placeholder="봇 닉네임 넣고 Enter" style="height:32px"><button class="btn sm" onclick="addWord('bl_bots')">추가</button></div>
+  <div class="swrow"><span class="t"><b>! 명령어 숨기기</b><span>!로 시작하는 채팅(봇 명령어)을 숨겨요.</span></span><button class="sw" id="bl_cmd" aria-label="명령어 숨기기 켜기/끄기"></button></div>
+  <span class="lbl">숨긴 사람</span>
+  <div class="chips" id="c_bl_users"></div>
+  <div class="msg hint" id="fltmsg"></div>
+ </div>
+ <div class="sec"><h2>최근 채팅한 사람 <span style="font-weight:400;color:var(--mut);font-size:12px">(최근 50명)</span></h2><button class="btn plain sm" onclick="loadFlt()">↻ 새로고침</button></div>
+ <div class="list" id="sndlist"></div>
+</section>
 <!-- 계정 -->
 <section class="pane" id="p-acct">
  <div class="box acc" id="acz"><span class="bdg cz">치지직</span><span class="mid"><b>네이버 계정</b><span id="acz_t" class="c-mut">확인 중…</span></span><span id="acz_b"></span></div>
@@ -4046,7 +4406,7 @@ function setMsg(id,t,ok){ const m=$(id); m.className='msg '+(ok===null?'hint':ok
 // ---- 탭
 function tab(t){ document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
  document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('on',p.id==='p-'+t));
- if(t==='quick'){ try{ api().live_touch(); }catch(e){} } if(t==='view') loadRect(); }
+ if(t==='quick'){ try{ api().live_touch(); }catch(e){} } if(t==='view') loadRect(); if(t==='filter') loadFlt(); }
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>tab(b.dataset.t));
 // ---- 단축키 이름
 const CODE={Enter:'Enter',Space:'Space',Tab:'Tab',Backspace:'Backspace',Insert:'Insert',Delete:'Delete',Home:'Home',End:'End',PageUp:'PageUp',PageDown:'PageDown',
@@ -4076,8 +4436,39 @@ function render(){ const c=state.cfg;
  sel.value=c.preset_hk_mod; $('preset_hotkeys').classList.toggle('on',!!c.preset_hotkeys);
  const pe=state.perr||[]; if(pe.length) setMsg('kmsg','이 프리셋 단축키는 다른 프로그램이 쓰고 있어요: '+pe.map(d=>c.preset_hk_mod+'+'+d).join(', '),false);
  renderPresets(); renderRecent(); if(live) renderLive(live); if(stat) renderSt(stat);
- renderObs(c);
+ renderObs(c); renderDon(c);
 }
+// ---- 필터
+function renderDon(c){ $('don_hl').classList.toggle('on',!!c.don_hl); $('donrow').style.opacity=c.don_hl?1:.45;
+ if(document.activeElement!==$('don_min')) $('don_min').value=c.don_min; if(document.activeElement!==$('don_hold')) $('don_hold').value=c.don_hold;
+ $('kw_self').classList.toggle('on',!!c.kw_self); $('bl_cmd').classList.toggle('on',!!c.bl_cmd); }
+let flt=null;
+function chip(text,onx,title){ const c=el('span','chip'); const t=el('span',null,text); if(title) c.title=title; c.appendChild(t);
+ const b=el('button',null,'×'); b.title='빼기'; b.onclick=onx; c.appendChild(b); return c; }
+function renderChips(key){ const box=$('c_'+key); box.innerHTML=''; const L=flt[key]||[];
+ if(!L.length){ box.appendChild(el('span','none',key==='kw_words'?'(없음)':'(없음)')); return; }
+ L.forEach((w,i)=>box.appendChild(chip(w,()=>setList(key,L.filter((_,j)=>j!==i))))); }
+function renderFlt(F){ flt=F; for(const k of ['kw_words','bl_words','bl_bots']) renderChips(k);
+ const ub=$('c_bl_users'); ub.innerHTML='';
+ if(!(F.bl_users||[]).length) ub.appendChild(el('span','none','(없음) — 아래 최근 채팅 목록에서 [숨기기]를 누르세요'));
+ (F.bl_users||[]).forEach(x=>ub.appendChild(chip(PN[x.p]+' · '+(x.n||'(이름 모름)'),()=>blk(x.p,x.u,x.n,false), x.u?'고유값으로 숨김 (닉네임을 바꿔도 숨겨져요)':'닉네임으로 숨김')));
+ const nm=Object.entries(F.me_names||{}).filter(([p,n])=>n).map(([p,n])=>PN[p]+' '+n);
+ $('mehint').textContent = nm.length ? '지금 강조 중: '+nm.join(', ')+' (저장하지 않아요)' : '로그인한 계정 닉네임이 들어간 채팅을 강조해요. 로그인하면 자동으로 알아내요 (저장하지 않아요).';
+ setMsg('fltmsg', F.hidden ? '이번 실행에서 숨긴 채팅 '+F.hidden+'개' : '', null);
+ const box=$('sndlist'); box.innerHTML='';
+ if(!(F.recent||[]).length){ box.appendChild(el('div','empty','아직 채팅이 없어요')); return; }
+ F.recent.forEach(x=>{ const r=el('div','it'+(x.b?' blk':'')); r.appendChild(bdg(x.p)); const mid=el('span','mid'); mid.appendChild(el('span','nm',x.n)); mid.appendChild(el('span','tx',x.t||'')); r.appendChild(mid);
+  const acts=el('span','acts'); acts.appendChild(x.b ? sbtn('숨김 해제',()=>blk(x.p,x.u,x.n,false),'ghost') : sbtn('숨기기',()=>blk(x.p,x.u,x.n,true),'off'));
+  r.appendChild(acts); box.appendChild(r); }); }
+async function loadFlt(){ try{ renderFlt(await api().filter_state()); }catch(e){} }
+async function setList(key,L){ const r=await api().set_list(key,L); if(r){ flt[key]=r; state.cfg[key]=r; renderChips(key); } }
+function addWord(key){ const i=$('i_'+key), v=i.value.trim(); if(!v) return; i.value=''; setList(key,[...(flt[key]||[]),v]); }
+for(const k of ['kw_words','bl_words','bl_bots']) $('i_'+k).addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing) addWord(k); });
+async function blk(p,u,n,on){ await api().block(p,u,n,on); loadFlt(); }
+$('don_hl').onclick=async ()=>{ const v=!state.cfg.don_hl; await api().set_value('don_hl', v); state.cfg.don_hl=v; renderDon(state.cfg); };
+$('kw_self').onclick=async ()=>{ const v=!state.cfg.kw_self; await api().set_value('kw_self', v); state.cfg.kw_self=v; renderDon(state.cfg); };
+$('bl_cmd').onclick=async ()=>{ const v=!state.cfg.bl_cmd; await api().set_value('bl_cmd', v); state.cfg.bl_cmd=v; renderDon(state.cfg); };
+for(const k of ['don_min','don_hold']) $(k).addEventListener('change', async e=>{ const v=await api().set_value(k, e.target.value); if(v!=null){ e.target.value=v; state.cfg[k]=v; } });
 // ---- 방송 송출
 function renderObs(c){ $('obs_enabled').classList.toggle('on',!!c.obs_enabled);
  if(document.activeElement!==$('obs_port')) $('obs_port').value=c.obs_port;
@@ -4235,7 +4626,8 @@ async function logout(p,b){ if(!b.dataset.arm){ b.dataset.arm='1'; b.textContent
  b.disabled=true; setMsg('amsg','로그아웃 중…',null); const r=await api().logout(p); setMsg('amsg',r.msg,r.ok); poll(); }
 async function load(){ state=await api().get_state(); render(); fillRect(state.rect); renderSt(state.st); }
 window.addEventListener('focus', ()=>{ try{ api().live_touch(); }catch(e){} });
-window.addEventListener('pywebviewready', () => { load(); setInterval(poll, 1500); setInterval(pollLive, 2000); });
+window.addEventListener('pywebviewready', () => { load(); setInterval(poll, 1500); setInterval(pollLive, 2000);
+ setInterval(()=>{ if($('p-filter').classList.contains('on') && !document.querySelector('#sndlist:hover')) loadFlt(); }, 3000); });
 </script></body></html>"""
 
 
