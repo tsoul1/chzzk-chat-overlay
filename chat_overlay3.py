@@ -35,7 +35,7 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
-APP_VERSION = "3.8.0"
+APP_VERSION = "3.8.1"
 REPO = "tsoul1/chzzk-chat-overlay"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
@@ -2456,7 +2456,8 @@ class App:
         self.buf_lock = threading.Lock()
         self.seq = 0
         self.sent_recent = collections.deque(maxlen=30)   # (플랫폼, 글, 보낸 시각): 내 채팅 임시/확정 줄 합치기
-        self.own_lines = {}           # (플랫폼, 글) -> (줄 키, 시각, 임시 번호처럼 보이는지)
+        self.yt_recent = collections.deque(maxlen=200)     # 최근 유튜브 줄: 임시 줄 → 확정 줄 짝 맞추기 (on_msgs)
+        self.emit_lock = threading.RLock()   # 내보내는 중에 '그 자리에서 바꾸기'가 끼어들지 않게
         # '방금 이상했어' 기록용 (최근 몇 분만 메모리에)
         self.raw_log = {"cz": collections.deque(maxlen=4000), "yt": collections.deque(maxlen=4000)}
         self.render_log = collections.deque(maxlen=3000)
@@ -2948,7 +2949,9 @@ class App:
     # ---------------- 채팅 흐름 (중복 거르기 / 순서 / 내 채팅 합치기)
     SEEN_MAX = 6000          # 플랫폼마다 기억하는 메시지 번호 수 (오래된 것부터 잊음)
     ORDER_DELAY = 0.4        # 이만큼 모았다가 시각순으로 내보냄
-    OWN_WINDOW = 60          # 보낸 뒤 이 시간 안에 같은 글이 두 번 오면 '임시 → 확정'으로 봄
+    OWN_WINDOW = 60          # 임시 줄이 나온 뒤 이 시간 안에 온 같은 사람·같은 글의 확정 줄은 그 자리에서 바꿈
+    SENT_WINDOW = 20         # 번호 모양을 모를 때: 보낸 뒤 이 시간 안의 같은 글만 '임시 → 확정'으로 봄
+    SAME_WINDOW = 5          # 유튜브: 같은 사람이 같은 글을 이 시간 안에 또 올리면 한 줄로 봄
 
     @staticmethod
     def _plain(parts):
@@ -2964,6 +2967,49 @@ class App:
         self.decision_log.append({"at": round(time.time(), 3), "s": p, "id": item.get("id", ""), "k": item.get("k", ""),
                                   "n": item.get("n", ""), "text": self._plain(item.get("p"))[:200],
                                   "decision": decision, "why": extra})
+
+    @staticmethod
+    def _yt_kind(mid):
+        """유튜브 줄 번호의 종류. 임시 줄(보내자마자 페이지가 그림)은 'CKTr…'처럼 C+A~P,
+        서버가 확정한 줄은 'ChwK…'처럼 C+g~v 로 시작 (번호 앞부분의 형식이 다름)."""
+        if re.match(r"C[A-P]", mid or ""):
+            return "tmp"
+        if re.match(r"C[g-v]", mid or ""):
+            return "ok"
+        return "?"
+
+    def _yt_pair(self, item, now, init=False):
+        """새 유튜브 줄이 이미 있는 줄과 같은 채팅인지. ('replace'|'drop', 있던 줄 키) 또는 ('', '')"""
+        text, kind = self._plain(item["p"]), self._yt_kind(item["id"])
+        u, n, t = item.get("u") or "", item["n"].lower(), item["t"]
+        same = [e for e in self.yt_recent if text and e["text"] == text
+                and (e["u"] == u if e["u"] and u else e["n"] == n)]
+        hit = None
+        if kind != "tmp":        # 확정 줄: 아직 짝이 없는 가장 오래된 임시 줄의 자리로
+            hit = next((e for e in same if e["kind"] == "tmp" and now - e["at"] < self.OWN_WINDOW), None)
+        elif not init:           # 임시 줄이 확정 줄보다 늦게 읽힌 경우
+            late = next((e for e in same if e["kind"] == "ok" and not e["paired"] and now - e["at"] < self.SAME_WINDOW), None)
+            if late:
+                late["paired"] = True
+                return "drop", late["k"]
+        if not hit and not init and "?" in [kind] + [e["kind"] for e in same]:     # 번호 모양을 모름: 방금 보낸 글일 때만
+            if any(sp == "yt" and st == text and now - at < self.SENT_WINDOW for sp, st, at in list(self.sent_recent)):
+                hit = next((e for e in same if not e["paired"] and now - e["at"] < self.SENT_WINDOW), None)
+        if hit:
+            old = hit["k"]
+            hit.update(k=item["k"], kind=kind, t=t, paired=True, u=hit["u"] or u)
+            return "replace", old
+        if kind != "tmp" and not init:      # 안전장치: 같은 사람 + 같은 글이 5초 안에 또 (서버 시각 기준, 없으면 읽은 시각)
+            for e in same:
+                if e["kind"] == "tmp" or e["init"]:
+                    continue
+                gap = abs(t - e["t"]) / 1000 if t and e["t"] else now - e["at"]
+                if gap <= self.SAME_WINDOW:
+                    old, e["k"] = e["k"], item["k"]
+                    return "replace", old
+        self.yt_recent.append({"k": item["k"], "text": text, "u": u, "n": n, "t": t, "at": now, "kind": kind,
+                               "paired": False, "init": bool(init)})
+        return "", ""
 
     def _seen_add(self, p, mid):
         d = self.seen[p]
@@ -3090,28 +3136,27 @@ class App:
             elif init and (p, item["n"], json.dumps(item["p"], ensure_ascii=False)) in sig:
                 self._decide(p, item, "drop", "번호 없음 + 다시 불러온 같은 줄")
                 continue
-            # 내가 방금 보낸 글: 유튜브는 임시 줄을 먼저 그렸다가 확정 줄로 다시 그림 → 그 자리에서 바꿈
-            if p == "yt" and self.sent_recent:
-                text = self._plain(item["p"])
-                key = (p, text)
-                if any(sp == p and st == text and now_w - t < self.OWN_WINDOW for sp, st, t in self.sent_recent):
-                    old = self.own_lines.get(key)
-                    tmp_like = not item["id"].startswith("Ch")
-                    if old and old[0] != item["k"] and now_w - old[1] < self.OWN_WINDOW and (old[2] or now_w - old[1] < 8):
-                        reps.append((old[0], item))
-                        self.own_lines.pop(key, None)
-                        self.sent_recent = collections.deque(
-                            [x for x in self.sent_recent if not (x[0] == p and x[1] == text)], maxlen=30)
-                        self._decide(p, item, "replace", f"내 채팅 임시 줄 {old[0]} → 확정 줄 (그 자리에서 바꿈)")
-                        continue
-                    self.own_lines[key] = (item["k"], now_w, tmp_like)
+            # 유튜브는 내가 보낸 글을 임시 줄로 먼저 그렸다가 번호가 다른 확정 줄로 다시 그림 → 그 자리에서 바꿈
+            if p == "yt" and not item.get("x"):
+                act, old = self._yt_pair(item, now_w, init)
+                if act == "replace":
+                    reps.append((old, item))
+                    self._decide(p, item, "replace", f"같은 채팅 {old} → 그 자리에서 바꿈")
+                    continue
+                if act == "drop":
+                    self._decide(p, item, "drop", f"이미 확정 줄 {old} 이(가) 있는 임시 줄")
+                    continue
             self._decide(p, item, "show", "초기 줄" if init else "")
             if item.get("x"):
                 log(f"{p}: 후원/특별 줄 x={item['x']} 금액={item.get('a') or '-'} 강조={'예' if item.get('pin') else '아니오'}"
                     f" 이미지={sum(1 for z in item['p'] if isinstance(z, dict))}")
             out.append(item)
         for oldk, item in reps:
-            self._emit_rep(oldk, item)
+            i = next((i for i, o in enumerate(out) if o["k"] == oldk), None)
+            if i is not None:        # 임시 줄과 확정 줄이 한 묶음으로 같이 들어온 경우
+                out[i] = item
+            else:
+                self._emit_rep(oldk, item)
         if not out:
             return
         if init:
@@ -3134,6 +3179,15 @@ class App:
         self.obs.add(items)     # 방송 송출 화면은 오버레이 숨김/자동 숨김과 상관없이 받음
 
     def _emit_rep(self, oldk, item):
+        with self.emit_lock:
+            with self.buf_lock:      # 아직 화면에 안 나간 줄이면 나가기 전에 바꿈 (순서는 그대로)
+                for x in self.buf:
+                    if x[3].get("k") == oldk:
+                        x[3] = item
+                        return
+            self._emit_rep_now(oldk, item)
+
+    def _emit_rep_now(self, oldk, item):
         for i, h in enumerate(self.history):
             if h.get("k") == oldk:
                 self.history[i] = item
@@ -3148,19 +3202,20 @@ class App:
         while not self.quitting:
             time.sleep(0.1)
             try:
-                with self.buf_lock:
-                    if not self.buf:
-                        continue
-                    cut = time.monotonic() - self.ORDER_DELAY
-                    ready = [x for x in self.buf if x[0] <= cut]
-                    if not ready:
-                        continue
-                    ready.sort(key=lambda x: (x[1], x[2]))
-                    n = len(ready) if len(ready) <= 3 else max(2, -(-len(ready) // 6))
-                    take = ready[:n]
-                    ids = {id(x) for x in take}
-                    self.buf = [x for x in self.buf if id(x) not in ids]
-                self._emit([x[3] for x in take])
+                with self.emit_lock:
+                    with self.buf_lock:
+                        if not self.buf:
+                            continue
+                        cut = time.monotonic() - self.ORDER_DELAY
+                        ready = [x for x in self.buf if x[0] <= cut]
+                        if not ready:
+                            continue
+                        ready.sort(key=lambda x: (x[1], x[2]))
+                        n = len(ready) if len(ready) <= 3 else max(2, -(-len(ready) // 6))
+                        take = ready[:n]
+                        ids = {id(x) for x in take}
+                        self.buf = [x for x in self.buf if id(x) not in ids]
+                    self._emit([x[3] for x in take])
             except Exception as e:  # noqa
                 log(f"채팅 내보내기 오류: {e!r}")
 
@@ -3468,15 +3523,21 @@ class App:
 
     def _send(self, p, text):
         name = PLAT_NAME.get(p, p)
+        # 보내기가 끝나기 전에 채팅 줄이 먼저 읽히기도 해서, 보내기 '전에' 적어 둠 (실패하면 지움)
+        sent = (p, self._plain([text]), time.time())
         with self.sending:
+            self.sent_recent.append(sent)
             try:
                 r = self._send_inner(p, text)
             except Exception as e:  # noqa
                 log(f"보내기 오류({p}): {e!r}")
                 r = "error"
         log(f"보내기 {p}: {r}")
-        if r == "ok":
-            self.sent_recent.append((p, self._plain([text]), time.time()))
+        if r != "ok":
+            try:
+                self.sent_recent.remove(sent)
+            except ValueError:
+                pass
         w = self.wd.get(p)
         if w is not None:
             if r in ("noscript", "noinput", "insertfail", "stuck", "error"):
