@@ -18,6 +18,7 @@ import re
 import shutil
 import socket
 import socketserver
+import struct
 import subprocess
 import sys
 import threading
@@ -35,7 +36,7 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
-APP_VERSION = "3.8.1"
+APP_VERSION = "3.8.2"
 REPO = "tsoul1/chzzk-chat-overlay"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
@@ -52,6 +53,8 @@ DEFAULTS = {
     "view_mode": "mix",
     "fair_share": True,      # 혼합 보기에서 한쪽 채팅이 몰려도 다른 쪽 줄을 최소 30%는 남김
     "opacity": 100,
+    "trans_method": "auto",  # 투명 방식: auto / alpha(픽셀마다 알파) / key(색 키, 예전 방식)
+    "trans_good": "",        # 자동에서 지난번에 잘 된 방식
     "max_lines": 15,
     "font_scale": 100,
     "show_badge": True,
@@ -311,6 +314,8 @@ def load_config():
     except (TypeError, ValueError):
         cfg["fade_sec"] = 20
     cfg["fade_old"] = bool(cfg.get("fade_old", False))
+    if cfg.get("trans_method") not in TRANS_METHODS:
+        cfg["trans_method"] = "auto"
     if cfg.get("nick_color") not in NICK_COLORS:
         cfg["nick_color"] = "user"
     for k, lo, hi in (("obs_port", 1024, 65535), ("obs_lines", 1, 100), ("obs_fade_sec", 5, 120), ("obs_opacity", 10, 100)):
@@ -1465,7 +1470,190 @@ _sig(user32.GetWindowRect, wintypes.BOOL, HWND, ctypes.POINTER(wintypes.RECT))
 _sig(user32.GetWindow, HWND, HWND, wintypes.UINT)
 
 
+# ---------------------------------------------------------------- 투명 처리 (v3.8.2)
+# alpha: 픽셀마다 알파 (DWM 유리 + WebView2 투명 배경). 색에 기대지 않음.
+# key:   예전 방식. 바탕색(1,1,1)과 '똑같은' 색만 투명 → 색이 조금이라도 바뀌는 PC에서는 온통 검게 보임.
+# 어느 쪽이든 정말 비쳐 보이는지는 오버레이 바로 뒤에 작은 점을 두 가지 색으로 놓고 화면에서 읽어 확인함.
+dwmapi = ctypes.WinDLL("dwmapi")
+_sig(dwmapi.DwmExtendFrameIntoClientArea, ctypes.c_long, HWND, ctypes.c_void_p)
+_sig(dwmapi.DwmGetWindowAttribute, ctypes.c_long, HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+_sig(user32.SetLayeredWindowAttributes, wintypes.BOOL, HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD)
+_sig(user32.PrintWindow, wintypes.BOOL, HWND, wintypes.HDC, wintypes.UINT)
+_sig(user32.RedrawWindow, wintypes.BOOL, HWND, ctypes.c_void_p, wintypes.HANDLE, wintypes.UINT)
+_sig(user32.DestroyWindow, wintypes.BOOL, HWND)
+_sig(user32.MonitorFromWindow, wintypes.HANDLE, HWND, wintypes.DWORD)
+_sig(gdi32.GetPixel, wintypes.DWORD, wintypes.HDC, ctypes.c_int, ctypes.c_int)
+_sig(gdi32.CreateCompatibleBitmap, wintypes.HANDLE, wintypes.HDC, ctypes.c_int, ctypes.c_int)
+_sig(gdi32.BitBlt, wintypes.BOOL, wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+     wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD)
+_sig(gdi32.CreateSolidBrush, wintypes.HANDLE, wintypes.DWORD)
+_sig(user32.FillRect, ctypes.c_int, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HANDLE)
+_sig(gdi32.CreateDCW, wintypes.HDC, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p)
+_sig(gdi32.GetICMProfileW, wintypes.BOOL, wintypes.HDC, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR)
+TRANS_METHODS = ("auto", "alpha", "key")
+TRANS_ORDER = ("alpha", "key")      # '자동'이 써 보는 순서
+TRANS_NAME = {"alpha": "알파", "key": "색 키"}
+KEY_RGB = (1, 1, 1)
+PROBE_A, PROBE_B = (60, 60, 60), (150, 150, 150)
+
+
+def _rgb(c):
+    return (c & 255, c >> 8 & 255, c >> 16 & 255)
+
+
+def screen_pixel(x, y):
+    """화면에 실제로 보이는 색. 못 읽으면 None."""
+    sdc = user32.GetDC(None)
+    mdc = gdi32.CreateCompatibleDC(sdc)
+    bm = gdi32.CreateCompatibleBitmap(sdc, 1, 1)
+    old = gdi32.SelectObject(mdc, bm)
+    try:
+        if not gdi32.BitBlt(mdc, 0, 0, 1, 1, sdc, x, y, 0x00CC0020):
+            return None
+        c = gdi32.GetPixel(mdc, 0, 0)
+        return None if c == 0xFFFFFFFF else _rgb(c)
+    finally:
+        gdi32.SelectObject(mdc, old)
+        gdi32.DeleteObject(bm)
+        gdi32.DeleteDC(mdc)
+        user32.ReleaseDC(None, sdc)
+
+
+def window_pixels(h, pts):
+    """창이 스스로 그린 색 (PrintWindow). 기록용."""
+    r = wintypes.RECT()
+    user32.GetWindowRect(h, ctypes.byref(r))
+    w, ht = r.right - r.left, r.bottom - r.top
+    sdc = user32.GetDC(None)
+    mdc = gdi32.CreateCompatibleDC(sdc)
+    bm = gdi32.CreateCompatibleBitmap(sdc, max(1, w), max(1, ht))
+    old = gdi32.SelectObject(mdc, bm)
+    try:
+        if not user32.PrintWindow(h, mdc, 2):      # PW_RENDERFULLCONTENT
+            return []
+        return [_rgb(gdi32.GetPixel(mdc, x - r.left, y - r.top)) for x, y in pts]
+    finally:
+        gdi32.SelectObject(mdc, old)
+        gdi32.DeleteObject(bm)
+        gdi32.DeleteDC(mdc)
+        user32.ReleaseDC(None, sdc)
+
+
+def covered_by_other(h, x, y):
+    """오버레이보다 위에 있는 보통 창이 그 점을 덮고 있는지 (다른 오버레이 같은 투명 창은 빼고)."""
+    w, n = user32.GetWindow(h, 3), 0        # 3 = GW_HWNDPREV
+    while w and n < 300:
+        n += 1
+        if user32.IsWindowVisible(w) and not user32.IsIconic(w) and not _get_long(w, GWL_EXSTYLE) & WS_EX_LAYERED:
+            r, ck = wintypes.RECT(), wintypes.DWORD()
+            user32.GetWindowRect(w, ctypes.byref(r))
+            if r.left <= x < r.right and r.top <= y < r.bottom:
+                dwmapi.DwmGetWindowAttribute(w, 14, ctypes.byref(ck), 4)    # 14 = DWMWA_CLOAKED
+                if not ck.value:
+                    return True
+        w = user32.GetWindow(w, 3)
+    return False
+
+
+def probe_transparency(h):
+    """{'v': 'ok'|'opaque'|'unknown', 'pts': [...], 'why'}: 오버레이 뒤의 점이 비쳐 보이는지."""
+    r = wintypes.RECT()
+    user32.GetWindowRect(h, ctypes.byref(r))
+    w, ht = r.right - r.left, r.bottom - r.top
+    pts = [(r.left + 8, r.top + 8), (r.right - 12, r.top + 8), (r.left + w // 2, r.top + 8),
+           (r.right - 12, r.top + ht // 3), (r.left + 8, r.top + ht // 3), (r.left + w // 2, r.top + ht // 2)]
+    S = 4
+    ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | 0x8
+    pw = user32.CreateWindowExW(ex, "Static", "ChzzkChatOverlay3-Probe", 0x80000000, r.left, r.top, S, S,
+                                None, None, kernel32.GetModuleHandleW(None), None)
+    if not pw:
+        return {"v": "unknown", "why": "probe window", "pts": []}
+    sdc = user32.GetDC(None)
+    mdc = gdi32.CreateCompatibleDC(sdc)
+    bm = gdi32.CreateCompatibleBitmap(sdc, S, S)
+    old = gdi32.SelectObject(mdc, bm)
+    out, flat, follow, why = [], [], 0, ""
+
+    def put(rgb, x, y):
+        br = gdi32.CreateSolidBrush(rgb[0] | rgb[1] << 8 | rgb[2] << 16)
+        user32.FillRect(mdc, ctypes.byref(wintypes.RECT(0, 0, S, S)), br)
+        gdi32.DeleteObject(br)
+        bf = BLENDFUNCTION(0, 0, 255, 0)
+        user32.UpdateLayeredWindow(pw, sdc, ctypes.byref(wintypes.POINT(x - 1, y - 1)), ctypes.byref(wintypes.SIZE(S, S)),
+                                   mdc, ctypes.byref(wintypes.POINT(0, 0)), 0, ctypes.byref(bf), 2)
+        user32.SetWindowPos(pw, h, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | 0x40)   # 오버레이 바로 뒤
+        time.sleep(0.05)
+        return screen_pixel(x, y)
+    try:
+        for x, y in pts:
+            if covered_by_other(h, x, y):
+                why = "covered"
+                continue
+            a, b = put(PROBE_A, x, y), put(PROBE_B, x, y)
+            if a is None or b is None:
+                why = "capture"
+                continue
+            out.append({"at": [x - r.left, y - r.top], "a": a, "b": b})
+            if sum(b) - sum(a) >= 90:       # 뒤의 점이 바뀐 만큼 화면도 바뀜 = 투명
+                follow += 1
+            elif max(abs(p - q) for p, q in zip(a, b)) <= 6:
+                flat.append(a)
+        # 일부만 불투명한 경우도 있어서 여러 점을 다 봄. 글자에 가린 점 하나쯤은 괜찮음
+        same = max((sum(max(abs(p - q) for p, q in zip(c, d)) <= 3 for d in flat) for c in flat), default=0)
+        v = "opaque" if same >= 2 or len(flat) >= 3 else "ok" if follow else "unknown"
+        return {"v": v, "pts": out, "why": why}
+    finally:
+        user32.DestroyWindow(pw)
+        gdi32.SelectObject(mdc, old)
+        gdi32.DeleteObject(bm)
+        gdi32.DeleteDC(mdc)
+        user32.ReleaseDC(None, sdc)
+
+
+def display_info():
+    """모니터마다 HDR · 색 프로필 · 배율 (버그 기록용)."""
+    hdr = {}
+    try:
+        np, nm = wintypes.UINT(), wintypes.UINT()
+        user32.GetDisplayConfigBufferSizes(2, ctypes.byref(np), ctypes.byref(nm))       # 2 = 켜진 화면만
+        paths, modes = (ctypes.c_ubyte * (72 * np.value))(), (ctypes.c_ubyte * (64 * nm.value))()
+        if user32.QueryDisplayConfig(2, ctypes.byref(np), paths, ctypes.byref(nm), modes, None) == 0:
+            raw = bytes(paths)
+            for i in range(np.value):
+                p = raw[i * 72:(i + 1) * 72]
+                nb = ctypes.create_string_buffer(struct.pack("<II", 1, 84) + p[0:12], 84)          # 장치 이름
+                cb = ctypes.create_string_buffer(struct.pack("<II", 9, 32) + p[20:32], 32)         # 고급 색(HDR)
+                if user32.DisplayConfigGetDeviceInfo(nb) == 0:
+                    name = nb.raw[20:84].decode("utf-16-le").split("\0")[0]
+                    if user32.DisplayConfigGetDeviceInfo(cb) == 0:
+                        v, _, bpc = struct.unpack("<III", cb.raw[20:32])
+                        hdr[name] = {"hdr_supported": bool(v & 1), "advanced_color_on": bool(v & 2),
+                                     "wide_color": bool(v & 4), "bits": bpc}
+    except Exception as e:  # noqa
+        hdr["err"] = repr(e)
+    out = []
+    try:
+        from System.Windows.Forms import Screen
+        for s in Screen.AllScreens:
+            b, name = s.Bounds, str(s.DeviceName).split("\0")[0]
+            d = {"name": name, "rect": [b.X, b.Y, b.Width, b.Height], "primary": bool(s.Primary), **hdr.get(name, {})}
+            dc = gdi32.CreateDCW(None, name, None, None)
+            if dc:
+                n, buf = wintypes.DWORD(520), ctypes.create_unicode_buffer(520)
+                if gdi32.GetICMProfileW(dc, ctypes.byref(n), buf):
+                    d["icc"] = os.path.basename(buf.value)
+                gdi32.DeleteDC(dc)
+            out.append(d)
+    except Exception as e:  # noqa
+        out.append({"err": repr(e)})
+    if "err" in hdr:
+        out.append({"hdr_err": hdr["err"]})
+    return out
+
+
 class Backdrop(threading.Thread):
+    hold = False        # 투명 확인 중엔 창 순서를 건드리지 않음
+
     def __init__(self, app):
         super().__init__(daemon=True)
         self.app = app
@@ -1552,7 +1740,7 @@ class Backdrop(threading.Thread):
             user32.SetWindowPos(self.hwnd, ov, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | 0x40)  # SHOWWINDOW
             self.shown = True
             self._zt = now
-        elif now - self._zt > 0.5:
+        elif now - self._zt > 0.5 and not self.hold:
             self._zt = now
             if user32.GetWindow(ov, 2) != self.hwnd:   # 2 = GW_HWNDNEXT: 오버레이 바로 뒤에 있게
                 user32.SetWindowPos(self.hwnd, ov, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
@@ -2285,6 +2473,15 @@ class SettingsApi:
                 self._app.cfg[key] = max(lo, min(hi, int(float(value))))
             except (TypeError, ValueError):
                 return self._app.cfg[key]
+        elif key == "trans_method":
+            if value not in TRANS_METHODS:
+                return self._app.cfg[key]
+            self._app.cfg[key] = value
+            self._app.cfg["trans_good"] = ""
+            self._app.trans_v, self._app.trans_warned = None, False
+            save_config(self._app.cfg)
+            threading.Thread(target=self._app.trans_ensure, args=("설정에서 바꿈", True), daemon=True).start()
+            return value
         elif key == "nick_color":
             if value not in NICK_COLORS:
                 return self._app.cfg[key]
@@ -2419,6 +2616,11 @@ class App:
         self.prev_hwnd = None
         self.visible = bool(self.cfg.get("visible", True))
         self.keyed = False
+        self.trans_now, self.trans_v = None, None    # 지금 투명 방식 / 확인 결과 (ok, opaque, unknown)
+        self.trans_key = KEY_RGB
+        self.trans_warned = False
+        self.trans_lock = threading.Lock()
+        self.trans_log = collections.deque(maxlen=40)
         self.lock = threading.RLock()
         self.js_lock = threading.Lock()
         self.history = collections.deque(maxlen=120)
@@ -2551,6 +2753,7 @@ class App:
         threading.Thread(target=self._cookie_loop, daemon=True).start()
         threading.Thread(target=self._update_loop, daemon=True).start()
         threading.Thread(target=self._emit_loop, daemon=True).start()
+        threading.Thread(target=self._trans_loop, daemon=True).start()
         self.tray.start()
         self.backdrop.start()
         threading.Thread(target=self.obs.apply, daemon=True).start()
@@ -2672,12 +2875,10 @@ class App:
     def _on_loaded(self):
         try:
             if not self.keyed:
-                from System.Drawing import Color
-
-                def key(f):
-                    f.BackColor = Color.FromArgb(1, 1, 1)
-                    f.TransparencyKey = Color.FromArgb(1, 1, 1)
-                self._ui(key)
+                want, good = self.cfg["trans_method"], self.cfg.get("trans_good")
+                if want == "auto":
+                    want = good if good in TRANS_ORDER else TRANS_ORDER[0]
+                self._trans_apply(want)
                 self.keyed = True
             self.hwnd = int(self._ui(lambda f: f.Handle.ToInt64()) or 0) or None
             log(f"오버레이 hwnd={self.hwnd}")
@@ -2743,7 +2944,149 @@ class App:
         else:
             ex &= ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
         _set_long(h, GWL_EXSTYLE, ex)
+        if self.trans_now == "alpha":
+            user32.SetLayeredWindowAttributes(h, 0, 255, 2)     # 이게 없으면 레이어드 창이 아예 안 보임
         user32.SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+
+    # ---------------- 투명 처리
+    def _trans_apply(self, method, key=None):
+        """투명 방식을 창에 적용. key = 투명으로 볼 색 (색 키 방식에서 보정할 때)."""
+        from System.Drawing import Color
+        brk = os.environ.get("CCO3_TRANS_BREAK")        # 테스트용: 바탕색을 일부러 어긋나게 ("3,3,3")
+        bg = tuple(int(v) for v in brk.split(",")) if brk else KEY_RGB
+        self.trans_key = tuple(key or KEY_RGB)
+
+        def f_(f):
+            m = (ctypes.c_int * 4)(*([-1] * 4 if method == "alpha" else [0] * 4))
+            if method == "alpha":
+                f.TransparencyKey = Color.Empty
+                f.Opacity = 1.0
+                f.BackColor = Color.FromArgb(0, 0, 0)
+            else:
+                f.BackColor = Color.FromArgb(*bg)
+                f.TransparencyKey = Color.FromArgb(*self.trans_key)
+            h = f.Handle.ToInt64()
+            dwmapi.DwmExtendFrameIntoClientArea(h, m)
+            return h
+        with self.lock:
+            if self.mode == "edit":
+                return False
+            self.trans_now = method
+            h = self._ui(f_)
+            if h:
+                self.hwnd = int(h)
+            self._apply_style()
+            # 창 전체(내장 브라우저 자리까지)를 새 바탕색으로 다시 칠함: 옛 색이 남으면 그 부분만 불투명해짐
+            self._ui(lambda f: user32.RedrawWindow(self.hwnd, None, None, 0x1 | 0x4 | 0x80 | 0x100) and True)
+        return True
+
+    def _trans_probe(self, reason):
+        if not (self.hwnd and self.visible and self.mode == "view" and user32.IsWindowVisible(self.hwnd)):
+            return {"v": "unknown", "why": "hidden", "pts": []}
+        self.backdrop.hold = True
+        try:
+            r = probe_transparency(self.hwnd)
+        finally:
+            self.backdrop.hold = False
+        rec = {"at": time.strftime("%H:%M:%S"), "reason": reason, "method": self.trans_now, "key": self.trans_key, **r}
+        try:
+            wr = wintypes.RECT()
+            user32.GetWindowRect(self.hwnd, ctypes.byref(wr))
+            rec["window"] = window_pixels(self.hwnd, [(p["at"][0] + wr.left, p["at"][1] + wr.top) for p in r["pts"]])
+            rec["rect"] = [wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top]
+            rec["dpi"] = int(user32.GetDpiForWindow(wintypes.HWND(self.hwnd)))
+        except Exception as e:  # noqa
+            rec["err"] = repr(e)
+        self.trans_log.append(rec)
+        log(f"투명 확인: {json.dumps(rec, ensure_ascii=False)}")
+        return r
+
+    def _trans_try(self, reason):
+        """지금 방식이 잘 되는지. 검게 나오면 한 번 더 보고, 색 키면 실제 색으로 보정해 봄."""
+        r = self._trans_probe(reason)
+        if r["v"] != "opaque":
+            return r["v"]
+        time.sleep(0.8)
+        r = self._trans_probe(reason + " 재확인")
+        if r["v"] != "opaque" or self.trans_now != "key":
+            return r["v"]
+        cols = collections.Counter(tuple(p["a"]) for p in r["pts"] if p["a"] == p["b"]).most_common(1)
+        if cols and cols[0][1] >= 2 and max(cols[0][0]) <= 24:      # 한 가지 색의 거의 검정일 때만
+            c = cols[0][0]
+            if c != tuple(self.trans_key) and self._trans_apply("key", c):
+                log(f"투명 색 보정: {KEY_RGB} → {c}")
+                time.sleep(0.4)
+                return self._trans_probe("색 보정")["v"]
+        return "opaque"
+
+    def trans_ensure(self, reason, reset=False):
+        """투명이 되는지 확인하고, '자동'이면 되는 방식으로 바꿈."""
+        with self.trans_lock:
+            want = self.cfg["trans_method"]
+            order = list(TRANS_ORDER) if want == "auto" else [want]
+            if want == "auto" and self.cfg.get("trans_good") in order:      # 지난번에 잘 된 방식 먼저
+                order.sort(key=lambda m: m != self.cfg["trans_good"])
+            if reset or self.trans_now not in order:
+                if not self._trans_apply(order[0]):
+                    return
+                time.sleep(0.4)
+            first = self.trans_now
+            v = self._trans_try(reason)
+            if v == "opaque":
+                for m in [m for m in order if m != first]:
+                    log(f"투명 안 됨({first}) → {m} 방식으로")
+                    if not self._trans_apply(m):
+                        return
+                    time.sleep(0.4)
+                    v = self._trans_try(f"자동 전환 {m}")
+                    if v == "ok":
+                        break
+                if v != "ok" and self.trans_now != first:
+                    self._trans_apply(first)        # 다 안 되면 처음 방식으로 되돌림
+                    v = "opaque"
+            self.trans_v = v
+            if v == "ok" and want == "auto" and self.cfg.get("trans_good") != self.trans_now:
+                self.cfg["trans_good"] = self.trans_now
+                save_config(self.cfg)
+            if v == "opaque":
+                log(f"투명 처리 실패: {json.dumps(display_info(), ensure_ascii=False)}")
+                if not self.trans_warned:
+                    self.trans_warned = True
+                    self.notice("⚠ 배경이 투명하게 안 나와요 — 설정 > 보기 > 투명 방식을 바꿔 보세요", ms=12000)
+            self.backdrop.poke()
+
+    def _trans_loop(self):
+        """켠 뒤 / 모니터·배율·해상도가 바뀐 뒤 / 못 봤을 때 다시 확인."""
+        last, due, tries = None, None, 0
+        while not self.quitting:
+            time.sleep(0.5)
+            try:
+                h = self.hwnd
+                if not (h and self.keyed and self.visible and self.mode == "view"):
+                    continue
+                sig = (user32.MonitorFromWindow(h, 2), int(user32.GetDpiForWindow(wintypes.HWND(h))),
+                       tuple(user32.GetSystemMetrics(i) for i in (76, 77, 78, 79, 80)))
+                now = time.monotonic()
+                if sig != last:
+                    why = "시작" if last is None else "화면 바뀜"
+                    last, due, tries = sig, (now + 1.5, why), 0
+                if due and now >= due[0]:
+                    why, due = due[1], None
+                    self.trans_ensure(why)
+                    if self.trans_v == "unknown" and tries < 6:
+                        tries += 1
+                        due = (time.monotonic() + 10 * tries, "다시 확인")
+            except Exception as e:  # noqa
+                log(f"투명 확인 오류: {e!r}")
+
+    def trans_state(self):
+        return {"want": self.cfg["trans_method"], "now": self.trans_now, "v": self.trans_v}
+
+    def trans_report(self):
+        return {"state": self.trans_state(), "key": self.trans_key, "displays": display_info(),
+                "windows": sys.getwindowsversion()[:3], "browser_args": os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"),
+                "webview2": self._ui(lambda f: str(f.webview.CoreWebView2.Environment.BrowserVersionString)),
+                "checks": list(self.trans_log)}
 
     # ---------------- 원본 채팅 페이지
     def _src_loaded(self, p):
@@ -3304,10 +3647,16 @@ class App:
                                "rendered": len(self.render_log), "decisions": len(self.decision_log)}}
             with open(os.path.join(d, "info.json"), "w", encoding="utf-8") as f:
                 f.write(self._scrub(json.dumps(info, ensure_ascii=False, indent=2)))
+            try:
+                tr = self.trans_report()
+            except Exception as e:  # noqa
+                tr = {"err": repr(e), "checks": list(self.trans_log)}
+            with open(os.path.join(d, "transparency.json"), "w", encoding="utf-8") as f:
+                f.write(self._scrub(json.dumps(tr, ensure_ascii=False, indent=1)))
             with open(os.path.join(d, "README.txt"), "w", encoding="utf-8") as f:
                 f.write("채팅 오버레이 '방금 이상했어' 기록\n"
                         f"- 최근 {self.BUG_SECONDS}초 동안 치지직/유튜브에서 읽은 원본 채팅(raw_*.jsonl), 오버레이에 나온 줄(rendered.jsonl),\n"
-                        "  중복 거르기 판단(dedupe.jsonl), 지금 화면(overlay_now.txt), 최근 로그, 버전/설정(info.json)\n"
+                        "  중복 거르기 판단(dedupe.jsonl), 지금 화면(overlay_now.txt), 투명 처리·모니터 정보(transparency.json), 최근 로그, 버전/설정(info.json)\n"
                         "- 로그인 쿠키·토큰은 들어 있지 않아요. 남의 닉네임/채팅 글은 들어 있으니 공유할 때 참고하세요.\n")
             zp = shutil.make_archive(d, "zip", d)
             self.last_bug = d
@@ -3379,7 +3728,8 @@ class App:
             src[p] = d
         upd = {k: v for k, v in (self.update or {}).items() if k != "assets"}
         return {"src": src, "vis": self.visible, "upd": dict(upd, cur=current_version()),
-                "hk": self.cfg["toggle_hotkey"], "obs": self.obs.state()}
+                "hk": self.cfg["toggle_hotkey"], "obs": self.obs.state(),
+                "trans": self.trans_state()}
 
     def refresh_names_async(self):
         threading.Thread(target=self._refresh_names, daemon=True).start()
@@ -3765,11 +4115,13 @@ class App:
 
     def _set_keyed(self, on):
         from System.Drawing import Color
+        if self.trans_now == "alpha":       # 알파 방식은 위치 조정 중에도 그대로 (클릭 통과만 끔)
+            return
 
         def f_(f):
             if on:
                 f.Opacity = 1.0
-                f.TransparencyKey = Color.FromArgb(1, 1, 1)
+                f.TransparencyKey = Color.FromArgb(*self.trans_key)
             else:
                 f.TransparencyKey = Color.Empty
                 f.Opacity = 0.85
@@ -4700,6 +5052,9 @@ footer .new{color:var(--amber);font-weight:700}
   <p class="note" id="edithint">조정 중엔 초록 막대를 끌어 옮기고 오른쪽 아래 모서리로 크기를 바꾼 뒤 [조정 끝]을 누르세요.</p>
   <div class="grid4"><label>X<input class="inp" type="number" id="rx"></label><label>Y<input class="inp" type="number" id="ry"></label><label>너비<input class="inp" type="number" id="rw"></label><label>높이<input class="inp" type="number" id="rh"></label></div>
   <div class="row"><button class="btn sm" onclick="applyRect()">숫자로 적용</button><button class="btn sm" onclick="loadRect()">현재 값</button></div>
+  <div class="fld" style="margin-top:10px"><span class="lbl">투명 방식 <span id="trst" style="color:var(--mut);font-weight:400"></span></span>
+   <div class="seg" id="trseg" style="grid-template-columns:repeat(3,1fr)"><button data-tr="auto">자동 (추천)</button><button data-tr="alpha">알파</button><button data-tr="key">색 키 (예전)</button></div>
+   <p class="note">배경이 검게 나오면 다른 방식을 골라 보세요.</p></div>
  </div>
  <p class="note">게임은 '창 전체화면(테두리 없는 창)' 모드여야 오버레이가 위에 보여요.</p>
 </section>
@@ -4847,6 +5202,7 @@ function render(){ const c=state.cfg;
  for(const k of ['opacity','max_lines','font_scale','bg_opacity']){ $(k).value=c[k]; showVal(k); }
  const st=c.chat_style||'basic'; document.querySelectorAll('#stseg button').forEach(b=>b.classList.toggle('on',b.dataset.st===st));
  const nc=c.nick_color==='platform'?'platform':'user'; document.querySelectorAll('#ncseg button').forEach(b=>b.classList.toggle('on',b.dataset.nc===nc));
+ document.querySelectorAll('#trseg button').forEach(b=>b.classList.toggle('on',b.dataset.tr===(c.trans_method||'auto')));
  $('bgrow').style.opacity=st==='basic'?.45:1; $('bghint').textContent=st==='basic'?'(A·B·C 모양에서 쓰여요)':'(0%면 배경 없음)';
  $('fade_old').classList.toggle('on',!!c.fade_old); $('fdrow').style.opacity=c.fade_old?1:.45; $('fade_sec').value=c.fade_sec;
  for(const k of ['show_badge','edge_ua_login']) $(k).checked=!!c[k];
@@ -4934,7 +5290,8 @@ function connText(s){
  return ['… 연결 중','c-amb']; }
 function loginText(s){ const v = s.acct!==null&&s.acct!==undefined ? s.acct : s.logged;
  if(v===true) return ['● 로그인됨','c-ok']; if(v===false) return ['▲ 로그인 필요','c-warn']; return ['… 로그인 확인 중','c-mut']; }
-function renderSt(S){ stat=S;
+function renderSt(S){
+ { const t=(S&&S.trans)||{}, n={alpha:'알파',key:'색 키'}[t.now]; $('trst').textContent = !n ? '' : '· 지금 '+n+(t.v==='ok'?' (투명 확인됨)':t.v==='opaque'?' (⚠ 투명 안 됨)':''); } stat=S;
  for(const p of ['cz','yt']){ const s=S.src[p]; const [t,c]=connText(s); const e=$('s'+p); e.textContent=t; e.className=c;
   e.title = s.conn==='lost' ? (s.reason||'')+' — 자동으로 다시 연결 중' : (s.msg||'');
   const [lt,lc]=loginText(s); $('l'+p).textContent=lt; $('l'+p).className=lc;
@@ -5031,6 +5388,7 @@ $('preset_hk_mod').addEventListener('change', async e=>{ await api().set_value('
 function showVal(k){ const v=$(k).value; $('v_'+k).textContent = k==='max_lines' ? v+'줄' : v+'%'; }
 for(const k of ['opacity','max_lines','font_scale','bg_opacity']) $(k).addEventListener('input', e=>{ showVal(k); api().set_value(k, e.target.value); state.cfg[k]=+e.target.value; });
 document.querySelectorAll('#stseg button').forEach(b=>b.onclick=async ()=>{ const v=await api().set_value('chat_style', b.dataset.st); if(v) state.cfg.chat_style=v; render(); });
+document.querySelectorAll('#trseg button').forEach(b=>b.onclick=async ()=>{ const v=await api().set_value('trans_method', b.dataset.tr); if(v) state.cfg.trans_method=v; render(); });
 document.querySelectorAll('#ncseg button').forEach(b=>b.onclick=async ()=>{ const v=await api().set_value('nick_color', b.dataset.nc); if(v) state.cfg.nick_color=v; render(); });
 $('fade_old').onclick=async ()=>{ const v=!state.cfg.fade_old; await api().set_value('fade_old', v); state.cfg.fade_old=v; render(); };
 $('fade_sec').addEventListener('change', async e=>{ const v=await api().set_value('fade_sec', e.target.value); if(v!=null){ e.target.value=v; state.cfg.fade_sec=v; } });
@@ -5060,7 +5418,22 @@ window.addEventListener('pywebviewready', () => { load(); setInterval(poll, 1500
 
 
 BROWSER_ARGS = ("--disable-background-timer-throttling --disable-renderer-backgrounding "
-                "--disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion")
+                "--disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion "
+                "--force-color-profile=srgb")      # 모니터 색 프로필·HDR에 따라 색이 바뀌지 않게
+
+
+def wait_browser_exit(storage, sec=20):
+    """앞서 켜 둔 내장 브라우저가 다 꺼질 때까지 기다림 (실행 인자가 다르면 같은 폴더를 함께 못 써서)."""
+    p, end = os.path.join(storage, "EBWebView", "lockfile"), time.monotonic() + sec
+    while time.monotonic() < end:
+        try:
+            os.close(os.open(p, os.O_RDWR))
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            time.sleep(0.3)
+    log("이전 내장 브라우저가 아직 켜져 있음")
 
 
 def main():
@@ -5089,8 +5462,11 @@ def main():
         time.sleep(0.5)
     else:
         return
-    os.environ.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", BROWSER_ARGS)
+    old = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "")
+    if BROWSER_ARGS not in old:
+        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"{old} {BROWSER_ARGS}".strip()
     storage = os.path.join(data_dir(), "webview")
+    wait_browser_exit(storage)
     copy_v2_login(storage)
     if os.environ.get("CCO3_DEBUG"):
         import faulthandler
