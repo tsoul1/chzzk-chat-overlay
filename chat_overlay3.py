@@ -36,7 +36,7 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
-APP_VERSION = "3.8.2"
+APP_VERSION = "3.8.3"
 REPO = "tsoul1/chzzk-chat-overlay"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
@@ -53,7 +53,7 @@ DEFAULTS = {
     "view_mode": "mix",
     "fair_share": True,      # 혼합 보기에서 한쪽 채팅이 몰려도 다른 쪽 줄을 최소 30%는 남김
     "opacity": 100,
-    "trans_method": "auto",  # 투명 방식: auto / alpha(픽셀마다 알파) / key(색 키, 예전 방식)
+    "trans_method": "auto",  # 투명 방식: auto / alpha(픽셀마다 알파) / compat(알파 + 창 섞어 그리기) / key(색 키, 예전 방식)
     "trans_good": "",        # 자동에서 지난번에 잘 된 방식
     "max_lines": 15,
     "font_scale": 100,
@@ -1473,10 +1473,12 @@ _sig(user32.GetWindow, HWND, HWND, wintypes.UINT)
 # ---------------------------------------------------------------- 투명 처리 (v3.8.2)
 # alpha: 픽셀마다 알파 (DWM 유리 + WebView2 투명 배경). 색에 기대지 않음.
 # key:   예전 방식. 바탕색(1,1,1)과 '똑같은' 색만 투명 → 색이 조금이라도 바뀌는 PC에서는 온통 검게 보임.
+# compat: alpha와 같고 창 전체를 254/255로 섞어 그리게 함 (100%일 때만 불투명해지는 PC용).
 # 어느 쪽이든 정말 비쳐 보이는지는 오버레이 바로 뒤에 작은 점을 두 가지 색으로 놓고 화면에서 읽어 확인함.
 dwmapi = ctypes.WinDLL("dwmapi")
 _sig(dwmapi.DwmExtendFrameIntoClientArea, ctypes.c_long, HWND, ctypes.c_void_p)
 _sig(dwmapi.DwmGetWindowAttribute, ctypes.c_long, HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+_sig(dwmapi.DwmSetWindowAttribute, ctypes.c_long, HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
 _sig(user32.SetLayeredWindowAttributes, wintypes.BOOL, HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD)
 _sig(user32.PrintWindow, wintypes.BOOL, HWND, wintypes.HDC, wintypes.UINT)
 _sig(user32.RedrawWindow, wintypes.BOOL, HWND, ctypes.c_void_p, wintypes.HANDLE, wintypes.UINT)
@@ -1486,15 +1488,29 @@ _sig(gdi32.GetPixel, wintypes.DWORD, wintypes.HDC, ctypes.c_int, ctypes.c_int)
 _sig(gdi32.CreateCompatibleBitmap, wintypes.HANDLE, wintypes.HDC, ctypes.c_int, ctypes.c_int)
 _sig(gdi32.BitBlt, wintypes.BOOL, wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
      wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD)
+_sig(gdi32.CreateDIBSection, wintypes.HANDLE, wintypes.HDC, ctypes.c_void_p, wintypes.UINT,
+     ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD)
 _sig(gdi32.CreateSolidBrush, wintypes.HANDLE, wintypes.DWORD)
 _sig(user32.FillRect, ctypes.c_int, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HANDLE)
 _sig(gdi32.CreateDCW, wintypes.HDC, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p)
 _sig(gdi32.GetICMProfileW, wintypes.BOOL, wintypes.HDC, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR)
-TRANS_METHODS = ("auto", "alpha", "key")
-TRANS_ORDER = ("alpha", "key")      # '자동'이 써 보는 순서
-TRANS_NAME = {"alpha": "알파", "key": "색 키"}
+TRANS_METHODS = ("auto", "alpha", "compat", "key")
+TRANS_ORDER = ("alpha", "compat", "key")      # '자동'이 써 보는 순서
+TRANS_NAME = {"alpha": "알파", "compat": "호환", "key": "색 키"}
 KEY_RGB = (1, 1, 1)
 PROBE_A, PROBE_B = (60, 60, 60), (150, 150, 150)
+
+
+def system_backdrop(h):
+    """윈도우가 창 뒤에 깔아 주는 배경(Mica) 종류. 1 = 없음. 윈도우 10 등 모르면 None."""
+    v = wintypes.DWORD()
+    return None if dwmapi.DwmGetWindowAttribute(h, 38, ctypes.byref(v), 4) else v.value     # 38 = DWMWA_SYSTEMBACKDROP_TYPE
+
+
+def no_system_backdrop(h):
+    """Mica 끄기. pywebview는 윈도우 앱 색이 '어둡게'면 모든 창에 Mica를 켜는데, 그러면 투명한 곳이 온통 (32,32,32)로 막힘."""
+    v = wintypes.DWORD(1)
+    dwmapi.DwmSetWindowAttribute(h, 38, ctypes.byref(v), 4)
 
 
 def _rgb(c):
@@ -1555,13 +1571,16 @@ def covered_by_other(h, x, y):
     return False
 
 
-def probe_transparency(h):
-    """{'v': 'ok'|'opaque'|'unknown', 'pts': [...], 'why'}: 오버레이 뒤의 점이 비쳐 보이는지."""
+def probe_transparency(h, behind=None, at=None):
+    """behind = 점을 놓을 자리(이 창 바로 뒤, 기본은 오버레이), at = 볼 자리(창 안 좌표).
+    {'v'': 'ok'|'opaque'|'unknown', 'pts': [...], 'why'}: 오버레이 뒤의 점이 비쳐 보이는지."""
     r = wintypes.RECT()
     user32.GetWindowRect(h, ctypes.byref(r))
     w, ht = r.right - r.left, r.bottom - r.top
     pts = [(r.left + 8, r.top + 8), (r.right - 12, r.top + 8), (r.left + w // 2, r.top + 8),
            (r.right - 12, r.top + ht // 3), (r.left + 8, r.top + ht // 3), (r.left + w // 2, r.top + ht // 2)]
+    if at is not None:
+        pts = [(r.left + x, r.top + y) for x, y in at]
     S = 4
     ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | 0x8
     pw = user32.CreateWindowExW(ex, "Static", "ChzzkChatOverlay3-Probe", 0x80000000, r.left, r.top, S, S,
@@ -1581,7 +1600,7 @@ def probe_transparency(h):
         bf = BLENDFUNCTION(0, 0, 255, 0)
         user32.UpdateLayeredWindow(pw, sdc, ctypes.byref(wintypes.POINT(x - 1, y - 1)), ctypes.byref(wintypes.SIZE(S, S)),
                                    mdc, ctypes.byref(wintypes.POINT(0, 0)), 0, ctypes.byref(bf), 2)
-        user32.SetWindowPos(pw, h, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | 0x40)   # 오버레이 바로 뒤
+        user32.SetWindowPos(pw, behind or h, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | 0x40)   # 바로 뒤
         time.sleep(0.05)
         return screen_pixel(x, y)
     try:
@@ -1659,6 +1678,8 @@ class Backdrop(threading.Thread):
         self.app = app
         self.hwnd = None
         self.ok = False
+        self.bad = False          # 이 창이 불투명하게 나오는 PC → 숨기고 상자를 오버레이 창 안에서 그림
+        self.checked = None       # 확인 결과 (None = 아직)
         self.want = None          # (css 너비, css 높이, [상자...])  ← 오버레이 JS가 보냄
         self.lock = threading.Lock()
         self.ev = threading.Event()
@@ -1724,7 +1745,7 @@ class Backdrop(threading.Thread):
         with self.lock:
             want = self.want
         # 기본 모양은 상자가 없지만 후원/강조 줄은 물든 상자를 그림 (상자 목록이 비면 숨김)
-        if not (ov and user32.IsWindowVisible(ov) and a.mode != "edit" and want and want[2]):
+        if self.bad or not (ov and user32.IsWindowVisible(ov) and a.mode != "edit" and want and want[2]):
             return self._hide()
         r = wintypes.RECT()
         user32.GetWindowRect(ov, ctypes.byref(r))
@@ -1745,15 +1766,29 @@ class Backdrop(threading.Thread):
             if user32.GetWindow(ov, 2) != self.hwnd:   # 2 = GW_HWNDNEXT: 오버레이 바로 뒤에 있게
                 user32.SetWindowPos(self.hwnd, ov, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
+    def free_points(self):
+        """상자가 없는(= 완전히 비쳐야 하는) 자리 몇 곳. 창 안 좌표."""
+        with self.lock:
+            want = self.want
+        if not (self.shown and self._drawn and want):
+            return []
+        W, H = self._drawn[2:4]
+        sx, sy = W / max(1.0, want[0]), H / max(1.0, want[1])
+        rc = [(b[0] * sx - 3, b[1] * sy - 3, (b[0] + b[2]) * sx + 3, (b[1] + b[3]) * sy + 3) for b in want[2]]
+        xs = (3, W - 4, W // 2, W // 4, W * 3 // 4)
+        out = [(x, H * i // 12) for i in range(1, 12) for x in xs
+               if not any(l <= x <= r and t <= H * i // 12 <= b for l, t, r, b in rc)]
+        return out[::max(1, len(out) // 6)][:6]
+
     def _draw(self, x0, y0, W, H, want):
-        from System.Drawing import Bitmap, Graphics, Color, SolidBrush, RectangleF
-        from System.Drawing.Imaging import PixelFormat
+        from System.Drawing import Bitmap, Graphics, Color, SolidBrush, RectangleF, Rectangle
+        from System.Drawing.Imaging import PixelFormat, ImageLockMode
         from System.Drawing.Drawing2D import GraphicsPath, SmoothingMode
         sx, sy = W / max(1.0, want[0]), H / max(1.0, want[1])
         bmp = Bitmap(W, H, PixelFormat.Format32bppPArgb)
         g = Graphics.FromImage(bmp)
         g.SmoothingMode = SmoothingMode.AntiAlias
-        g.Clear(Color.FromArgb(0, 0, 0, 0))
+        g.Clear(Color.FromArgb(255 if os.environ.get("CCO3_BACK_BREAK") else 0, 0, 0, 0))    # 테스트용: 일부러 불투명하게
         for b in want[2]:
             try:
                 x, y, w, h, r1, r2, r3, r4, ct, cb, R, G, B, A = [float(v) for v in b[:14]]
@@ -1782,9 +1817,19 @@ class Backdrop(threading.Thread):
             br.Dispose()
             p.Dispose()
         g.Dispose()
-        hb = bmp.GetHbitmap(Color.FromArgb(0)).ToInt64()
-        bmp.Dispose()
+        # 알파가 그대로 남게 32비트 그림(DIB)을 직접 만들어 옮김 (GetHbitmap은 알파 보존이 보장되지 않음)
+        bi = ctypes.create_string_buffer(struct.pack("<IiiHHIIiiII", 40, W, -H, 1, 32, 0, 0, 0, 0, 0, 0), 44)
+        bits = ctypes.c_void_p()
         sdc = user32.GetDC(None)
+        hb = gdi32.CreateDIBSection(sdc, bi, 0, ctypes.byref(bits), None, 0)
+        if not hb:
+            user32.ReleaseDC(None, sdc)
+            bmp.Dispose()
+            raise OSError("CreateDIBSection")
+        d = bmp.LockBits(Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb)
+        ctypes.memmove(bits, d.Scan0.ToInt64(), W * H * 4)      # 32비트라 줄 간격 = 너비 × 4
+        bmp.UnlockBits(d)
+        bmp.Dispose()
         mdc = gdi32.CreateCompatibleDC(sdc)
         old = gdi32.SelectObject(mdc, hb)
         try:
@@ -2929,7 +2974,7 @@ class App:
         c = {k: self.cfg[k] for k in ("opacity", "max_lines", "font_scale", "show_badge", "auto_hide", "auto_hide_sec",
                                       "view_mode", "fair_share", "chat_style", "bg_opacity", "fade_old", "fade_sec", "nick_color",
                                       "don_hold")}
-        c["bd"] = bool(self.backdrop and self.backdrop.ok)
+        c["bd"] = bool(self.backdrop and self.backdrop.ok and not self.backdrop.bad)
         self._ov_js("ov.cfg(" + json.dumps(c) + ")")
         self.obs.push_cfg()
 
@@ -2944,8 +2989,9 @@ class App:
         else:
             ex &= ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
         _set_long(h, GWL_EXSTYLE, ex)
-        if self.trans_now == "alpha":
-            user32.SetLayeredWindowAttributes(h, 0, 255, 2)     # 이게 없으면 레이어드 창이 아예 안 보임
+        no_system_backdrop(h)
+        if self.trans_now in ("alpha", "compat"):
+            user32.SetLayeredWindowAttributes(h, 0, 255 if self.trans_now == "alpha" else 254, 2)     # 이게 없으면 레이어드 창이 아예 안 보임
         user32.SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
     # ---------------- 투명 처리
@@ -2957,8 +3003,8 @@ class App:
         self.trans_key = tuple(key or KEY_RGB)
 
         def f_(f):
-            m = (ctypes.c_int * 4)(*([-1] * 4 if method == "alpha" else [0] * 4))
-            if method == "alpha":
+            m = (ctypes.c_int * 4)(*([0] * 4 if method == "key" else [-1] * 4))
+            if method != "key":
                 f.TransparencyKey = Color.Empty
                 f.Opacity = 1.0
                 f.BackColor = Color.FromArgb(0, 0, 0)
@@ -2988,7 +3034,8 @@ class App:
             r = probe_transparency(self.hwnd)
         finally:
             self.backdrop.hold = False
-        rec = {"at": time.strftime("%H:%M:%S"), "reason": reason, "method": self.trans_now, "key": self.trans_key, **r}
+        rec = {"at": time.strftime("%H:%M:%S"), "reason": reason, "method": self.trans_now, "key": self.trans_key,
+               "sys_backdrop": system_backdrop(self.hwnd), **r}
         try:
             wr = wintypes.RECT()
             user32.GetWindowRect(self.hwnd, ctypes.byref(wr))
@@ -3055,9 +3102,35 @@ class App:
                     self.notice("⚠ 배경이 투명하게 안 나와요 — 설정 > 보기 > 투명 방식을 바꿔 보세요", ms=12000)
             self.backdrop.poke()
 
+    def _back_check(self):
+        """상자 배경 창이 비쳐 보이는지. 불투명하면 숨기고 상자를 오버레이 창 안에서 그림."""
+        bd = self.backdrop
+        at = bd.free_points()
+        if not at:
+            return
+        with self.trans_lock:
+            bd.hold = True
+            try:
+                r = probe_transparency(self.hwnd, bd.hwnd, at)
+                if r["v"] == "opaque":
+                    time.sleep(0.5)
+                    at = bd.free_points()       # 그새 채팅이 올라와 상자가 움직였을 수 있음
+                    r = probe_transparency(self.hwnd, bd.hwnd, at) if at else {"v": "unknown", "pts": [], "why": "moved"}
+            finally:
+                bd.hold = False
+        bd.checked = r["v"]
+        rec = {"at": time.strftime("%H:%M:%S"), "reason": "상자 배경 창", "method": self.trans_now, **r}
+        self.trans_log.append(rec)
+        log(f"상자 배경 창 투명 확인: {json.dumps(rec, ensure_ascii=False)}")
+        if r["v"] == "opaque":
+            bd.bad = True
+            bd.poke()
+            self.push_cfg()
+            log("상자 배경 창이 불투명함 → 창 안에서 그리기")
+
     def _trans_loop(self):
         """켠 뒤 / 모니터·배율·해상도가 바뀐 뒤 / 못 봤을 때 다시 확인."""
-        last, due, tries = None, None, 0
+        last, due, tries, bdue = None, None, 0, 0.0
         while not self.quitting:
             time.sleep(0.5)
             try:
@@ -3070,20 +3143,29 @@ class App:
                 if sig != last:
                     why = "시작" if last is None else "화면 바뀜"
                     last, due, tries = sig, (now + 1.5, why), 0
+                    self.backdrop.checked = None
+                if system_backdrop(h) not in (None, 1):     # 윈도우 테마가 바뀌면 pywebview가 다시 켬
+                    no_system_backdrop(h)
+                    log("윈도우 창 배경(Mica) 다시 끔")
                 if due and now >= due[0]:
                     why, due = due[1], None
                     self.trans_ensure(why)
                     if self.trans_v == "unknown" and tries < 6:
                         tries += 1
                         due = (time.monotonic() + 10 * tries, "다시 확인")
+                elif self.trans_v == "ok" and now >= bdue and self.backdrop.shown and self.backdrop.checked in (None, "unknown"):
+                    bdue = now + (3 if self.backdrop.checked is None else 30)
+                    self._back_check()
             except Exception as e:  # noqa
                 log(f"투명 확인 오류: {e!r}")
 
     def trans_state(self):
-        return {"want": self.cfg["trans_method"], "now": self.trans_now, "v": self.trans_v}
+        return {"want": self.cfg["trans_method"], "now": self.trans_now, "v": self.trans_v,
+                "boxes": "창 안" if self.backdrop.bad else "배경 창"}
 
     def trans_report(self):
         return {"state": self.trans_state(), "key": self.trans_key, "displays": display_info(),
+                "sys_backdrop": system_backdrop(self.hwnd) if self.hwnd else None, "dark_apps": self._ui(lambda f: f.is_dark_theme()),
                 "windows": sys.getwindowsversion()[:3], "browser_args": os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"),
                 "webview2": self._ui(lambda f: str(f.webview.CoreWebView2.Environment.BrowserVersionString)),
                 "checks": list(self.trans_log)}
@@ -4115,7 +4197,7 @@ class App:
 
     def _set_keyed(self, on):
         from System.Drawing import Color
-        if self.trans_now == "alpha":       # 알파 방식은 위치 조정 중에도 그대로 (클릭 통과만 끔)
+        if self.trans_now != "key":       # 알파 · 호환 방식은 위치 조정 중에도 그대로 (클릭 통과만 끔)
             return
 
         def f_(f):
@@ -5053,7 +5135,7 @@ footer .new{color:var(--amber);font-weight:700}
   <div class="grid4"><label>X<input class="inp" type="number" id="rx"></label><label>Y<input class="inp" type="number" id="ry"></label><label>너비<input class="inp" type="number" id="rw"></label><label>높이<input class="inp" type="number" id="rh"></label></div>
   <div class="row"><button class="btn sm" onclick="applyRect()">숫자로 적용</button><button class="btn sm" onclick="loadRect()">현재 값</button></div>
   <div class="fld" style="margin-top:10px"><span class="lbl">투명 방식 <span id="trst" style="color:var(--mut);font-weight:400"></span></span>
-   <div class="seg" id="trseg" style="grid-template-columns:repeat(3,1fr)"><button data-tr="auto">자동 (추천)</button><button data-tr="alpha">알파</button><button data-tr="key">색 키 (예전)</button></div>
+   <div class="seg" id="trseg" style="grid-template-columns:repeat(4,1fr)"><button data-tr="auto">자동 (추천)</button><button data-tr="alpha">알파</button><button data-tr="compat">호환</button><button data-tr="key">색 키 (예전)</button></div>
    <p class="note">배경이 검게 나오면 다른 방식을 골라 보세요.</p></div>
  </div>
  <p class="note">게임은 '창 전체화면(테두리 없는 창)' 모드여야 오버레이가 위에 보여요.</p>
@@ -5291,7 +5373,7 @@ function connText(s){
 function loginText(s){ const v = s.acct!==null&&s.acct!==undefined ? s.acct : s.logged;
  if(v===true) return ['● 로그인됨','c-ok']; if(v===false) return ['▲ 로그인 필요','c-warn']; return ['… 로그인 확인 중','c-mut']; }
 function renderSt(S){
- { const t=(S&&S.trans)||{}, n={alpha:'알파',key:'색 키'}[t.now]; $('trst').textContent = !n ? '' : '· 지금 '+n+(t.v==='ok'?' (투명 확인됨)':t.v==='opaque'?' (⚠ 투명 안 됨)':''); } stat=S;
+ { const t=(S&&S.trans)||{}, n={alpha:'알파',compat:'호환',key:'색 키'}[t.now]; $('trst').textContent = !n ? '' : '· 지금 '+n+(t.v==='ok'?' (투명 확인됨)':t.v==='opaque'?' (⚠ 투명 안 됨)':''); } stat=S;
  for(const p of ['cz','yt']){ const s=S.src[p]; const [t,c]=connText(s); const e=$('s'+p); e.textContent=t; e.className=c;
   e.title = s.conn==='lost' ? (s.reason||'')+' — 자동으로 다시 연결 중' : (s.msg||'');
   const [lt,lc]=loginText(s); $('l'+p).textContent=lt; $('l'+p).className=lc;
