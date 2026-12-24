@@ -37,7 +37,7 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
-APP_VERSION = "3.9.0"
+APP_VERSION = "3.9.1"
 REPO = "tsoul1/chzzk-chat-overlay"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
@@ -2054,7 +2054,7 @@ html{--bgx:max(var(--bgo),.6)}
 #inp{width:100%;box-sizing:border-box;background:#111;color:#fff;border:1px solid #444;border-radius:5px;padding:6px 7px;font:14px 'Malgun Gothic',sans-serif;outline:none}
 #hint{font:11px 'Malgun Gothic',sans-serif;color:#aaa;margin-top:2px}
 html.idle:not(.chat):not(.edit) #wrap{opacity:0}
-/* 링크 보관함: 맨 위 얇은 띠. 새 링크는 10초만 주소를 보이고 아이콘 + 개수로 줄어듦. 클릭은 입력창/보관함을 연 동안만 */
+/* 링크 보관함: 맨 위 얇은 띠. 새 링크 주소를 10초만 보이고 사라짐. 아이콘 + 개수는 입력창을 연 동안만 (그때만 클릭됨) */
 #lk{display:none;position:absolute;left:4px;top:4px;max-width:calc(100% - 8px);box-sizing:border-box;z-index:4;background:rgba(0,0,0,.82);border-radius:7px;overflow:hidden;
  color:#fff;font:calc(12px * var(--fs))/1.45 'Malgun Gothic','맑은 고딕',sans-serif;opacity:var(--op);transition:opacity .5s ease;user-select:none;cursor:pointer}
 html.haslk:not(.edit) #lk,html.links #lk{display:block}
@@ -2219,7 +2219,7 @@ ov.lkSet=function(items,max,rev,fresh){ if(rev<lk.rev) return; lk.rev=rev;
   if(fresh&&items.length){ lk.fresh=true; clearTimeout(lk.t); lk.t=setTimeout(()=>{ lk.fresh=false; ov.lkDraw(); },10000); }
   ov.lkDraw(); };
 ov.lkDraw=function(){ const L=lk.items, C=H.classList;
-  C.toggle('haslk',L.length>0); C.toggle('lkopen',lk.open);
+  C.toggle('haslk',L.length>0&&(lk.fresh||ov.mode==='chat')); C.toggle('lkopen',lk.open);
   lkh.textContent=''; lkl.textContent='';
   if(!lk.open){
     if(lk.fresh&&L.length){ const a=lkMk('div',null,'🔗 '); a.appendChild(lkMk('span','u',lkShort(L[0].u))); lkh.appendChild(a);
@@ -5479,7 +5479,7 @@ footer .new{color:var(--amber);font-weight:700}
   <div class="swrow"><span class="t"><b>링크 보관 개수</b><span>채팅에 올라온 링크를 모아 둬요. 다 차면 가장 오래된 링크부터 지워져요.</span></span>
    <span class="row"><button class="btn sm" onclick="stepLink(-1)" aria-label="하나 줄이기">−</button><input class="inp num" type="number" id="link_max" min="1" max="30" aria-label="링크 보관 개수"><button class="btn sm" onclick="stepLink(1)" aria-label="하나 늘리기">+</button></span></div>
   <div class="row"><button class="btn sm" onclick="clearLinks()">모은 링크 모두 지우기</button><span class="msg" id="lkmsg"></span></div>
-  <p class="note">채팅 입력 중에 오버레이 맨 위 🔗를 누르거나 <b id="lkhk"></b>로 열어요.</p>
+  <p class="note">평소에는 숨어 있어요. 채팅 입력 중에 맨 위에 나오는 🔗를 누르거나 <b id="lkhk"></b>로 열어요.</p>
  </div>
  <div class="box">
   <div class="sec"><h2>위치 · 크기</h2><button class="btn sm" id="editbtn" onclick="toggleEdit()">위치·크기 조정 시작</button></div>
