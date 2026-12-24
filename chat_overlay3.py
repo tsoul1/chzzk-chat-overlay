@@ -2654,7 +2654,10 @@ class SettingsApi:
         return self._app.logout(plat)
 
     def check_update(self):
-        self._app.update_force.set()
+        a = self._app
+        if a.update.get("state") in ("latest", "error"):     # 누르자마자 '확인 중'으로 보이게
+            a.update = {"state": "checking"}
+        a.update_force.set()
         return True
 
     def do_update(self):
@@ -4969,7 +4972,7 @@ class App:
                                           ("트레이 메뉴나 설정창 아래 [지금 업데이트]를 누르세요." if can else "설정창 아래에서 다운로드 페이지를 열 수 있어요."),
                                           kind="update")
                 else:
-                    self.update = {"state": "latest", "ver": tag.lstrip("vV")}
+                    self.update = {"state": "latest", "ver": tag.lstrip("vV"), "at": time.strftime("%H:%M")}
                     log(f"새 버전 확인: 최신 ({tag}, 지금 {cur})")
             except Exception as e:  # noqa
                 if self.update.get("state") not in ("downloading", "applying"):
@@ -5753,8 +5756,9 @@ function renderSt(S){
    if(u.err){ const e=el('div','c-warn',u.err); e.style.marginTop='3px'; ue.appendChild(e); } } }
  else if(u.state==='downloading'){ ue.dataset.sig=''; ue.textContent='v'+u.ver+' 내려받는 중… '+(u.msg||((u.pct||0)+'%')); }
  else if(u.state==='applying'){ ue.dataset.sig=''; ue.textContent='v'+u.ver+'로 바꾸는 중… 잠깐 꺼졌다가 다시 켜져요'; }
- else { ue.dataset.sig=''; ue.innerHTML=''; ue.textContent = u.state==='latest' ? '새 버전 확인: 최신 버전이에요' : u.state==='error' ? '새 버전 확인 실패 ' : '새 버전 확인 중…';
-  if(u.state==='error'){ const a=el('a',null,'다시 확인'); a.onclick=()=>{ api().check_update(); ue.textContent='새 버전 확인 중…'; }; ue.appendChild(a); } }
+ else { const sig=(u.state||'')+'|'+(u.at||''); if(ue.dataset.sig!==sig){ ue.dataset.sig=sig;   // 같은 상태면 다시 그리지 않음 (버튼을 누르는 중에 바뀌지 않게)
+  ue.textContent = u.state==='latest' ? '최신 버전이에요'+(u.at?' ('+u.at+' 확인) ':' ') : u.state==='error' ? '새 버전을 확인하지 못했어요 ' : '새 버전 확인 중… ';
+  if(u.state==='latest'||u.state==='error'){ const b=el('button','btn sm','업데이트 확인'); b.style.height='26px'; b.onclick=async()=>{ b.disabled=true; await api().check_update(); poll(); }; ue.appendChild(b); } } }
 }
 async function poll(){ try{ renderSt(await api().get_status()); }catch(e){} }
 // ---- 방송 연결
