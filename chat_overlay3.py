@@ -11,6 +11,7 @@
 import collections
 import ctypes
 import http.server
+import ipaddress
 import json
 import os
 import queue
@@ -36,7 +37,7 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
-APP_VERSION = "3.8.3"
+APP_VERSION = "3.9.0"
 REPO = "tsoul1/chzzk-chat-overlay"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
@@ -50,6 +51,8 @@ DEFAULTS = {
     "chat_yt_hotkey": "Ctrl+Shift+Enter",
     "view_hotkey": "Ctrl+Alt+M",   # 보기 모드 바꾸기 (혼합 → 위아래 → 좌우 → 치지직만 → 유튜브만)
     "bug_hotkey": "Ctrl+Alt+B",    # '방금 이상했어' 기록 저장
+    "link_hotkey": "Ctrl+Alt+L",   # 링크 보관함만 열기 / 닫기
+    "link_max": 5,           # 채팅에 올라온 링크를 몇 개까지 보관할지 (넘치면 오래된 것부터 지움)
     "view_mode": "mix",
     "fair_share": True,      # 혼합 보기에서 한쪽 채팅이 몰려도 다른 쪽 줄을 최소 30%는 남김
     "opacity": 100,
@@ -102,8 +105,8 @@ DEFAULTS = {
     "rect": None,
     "visible": True,
 }
-HK_KEYS = {1: "toggle_hotkey", 2: "chat_cz_hotkey", 3: "chat_yt_hotkey", 4: "view_hotkey", 5: "bug_hotkey"}
-ID_TOGGLE, ID_CZ, ID_YT, ID_VIEW, ID_BUG = 1, 2, 3, 4, 5
+HK_KEYS = {1: "toggle_hotkey", 2: "chat_cz_hotkey", 3: "chat_yt_hotkey", 4: "view_hotkey", 5: "bug_hotkey", 6: "link_hotkey"}
+ID_TOGGLE, ID_CZ, ID_YT, ID_VIEW, ID_BUG, ID_LINK = 1, 2, 3, 4, 5, 6
 VIEW_MODES = ("mix", "tb", "lr", "cz", "yt")
 CHAT_STYLES = ("basic", "a", "b", "c")
 NICK_COLORS = ("user", "platform")
@@ -115,6 +118,7 @@ PLAT_NAME = {"cz": "치지직", "yt": "유튜브"}
 PRESET_HID = 10          # 단축키 ID 11..19 = 프리셋 1..9
 PRESET_MODS = ("Ctrl+Alt", "Ctrl+Shift", "Alt+Shift", "Ctrl+Alt+Shift")
 MAX_PRESETS, MAX_RECENT = 30, 10
+LINK_MAX = 30            # 링크 보관 개수 설정의 상한
 
 # ---------------------------------------------------------------- 단축키 이름 <-> 가상키
 MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
@@ -318,7 +322,8 @@ def load_config():
         cfg["trans_method"] = "auto"
     if cfg.get("nick_color") not in NICK_COLORS:
         cfg["nick_color"] = "user"
-    for k, lo, hi in (("obs_port", 1024, 65535), ("obs_lines", 1, 100), ("obs_fade_sec", 5, 120), ("obs_opacity", 10, 100)):
+    for k, lo, hi in (("obs_port", 1024, 65535), ("obs_lines", 1, 100), ("obs_fade_sec", 5, 120), ("obs_opacity", 10, 100),
+                      ("link_max", 1, LINK_MAX)):
         try:
             cfg[k] = max(lo, min(hi, int(cfg.get(k, DEFAULTS[k]))))
         except (TypeError, ValueError):
@@ -359,6 +364,136 @@ def load_config():
         cfg[k] = clean_words(cfg.get(k, DEFAULTS[k]))
     cfg["bl_users"] = clean_users(cfg.get("bl_users"))
     return cfg
+
+
+# ---------------------------------------------------------------- 채팅 속 링크
+_TLD = ("com|net|org|kr|tv|gg|io|me|be|ly|gl|app|dev|co|jp|us|uk|info|xyz|shop|store|site|link|live|cc|to|ai|wiki|page|"
+        "blog|news|game|games|edu|gov")
+_URL_TAIL = r"(?::\d{1,5})?(?:[/?#][^\s<>\"'`\\\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\u2060-\u206f]*)?"
+# https://… 또는 (앞에 글자가 붙지 않은) youtu.be/… 처럼 주소만 적은 것. 이메일 · @가 낀 주소는 뺌
+URL_RE = re.compile(
+    r"(?i)(?:(?<![a-z0-9])https?://(?:[a-z0-9-]+\.)+[a-z0-9-]{2,}(?![a-z0-9@-]|\.[a-z0-9]|:[^/\s]*@)" + _URL_TAIL
+    + r"|(?<![a-z0-9@._/:=%&?#+-])(?:[a-z0-9-]+\.)*[a-z0-9-]{2,}\.(?:" + _TLD + r")(?![a-z0-9@-]|\.[a-z0-9])" + _URL_TAIL + ")")
+_PAIRS = {")": "(", "]": "[", "}": "{"}
+
+
+def clean_url(u):
+    """브라우저로 열어도 되는 http(s) 주소만 돌려줌. 아니면 ''."""
+    u = str(u or "").strip()
+    if not re.match(r"(?i)https?://", u):
+        u = "https://" + u
+    if len(u) > 2000 or re.search(r"[\s<>\"'`\\\x00-\x1f\x7f\u200b-\u200f\u2028-\u202e\u2060-\u206f]", u):
+        return ""
+    try:
+        x = urllib.parse.urlsplit(u)
+        host = (x.hostname or "").rstrip(".")
+        x.port                      # 잘못된 포트면 ValueError
+    except ValueError:
+        return ""
+    if x.scheme.lower() not in ("http", "https") or "@" in x.netloc:
+        return ""
+    # 유튜브가 바깥 주소를 감싼 것(redirect?q=)은 진짜 주소로
+    if host in ("www.youtube.com", "youtube.com") and x.path == "/redirect":
+        q = (urllib.parse.parse_qs(x.query).get("q") or [""])[0]
+        return "" if re.match(r"(?i)https?://(www\.)?youtube\.com/redirect", q) else clean_url(q)
+    if not re.fullmatch(r"(?i)(?:[a-z0-9_-]+\.)+[a-z0-9-]{2,}", host):
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return ""
+    if re.fullmatch(r"[\d.]+", host) or host.lower().endswith((".local", ".localhost", ".internal")):
+        try:                        # 공유기 같은 내 네트워크 주소는 모으지 않음
+            if not ipaddress.ip_address(host).is_global:
+                return ""
+        except ValueError:
+            return ""
+    return u
+
+
+def _trim_url(u):
+    """문장 끝에 붙은 마침표 · 괄호 등을 뗌."""
+    while u:
+        c = u[-1]
+        if c in ".,!?;:~…·*\"'”’》」』":
+            u = u[:-1]
+        elif c in _PAIRS and u.count(c) > u.count(_PAIRS[c]):
+            u = u[:-1]
+        else:
+            break
+    return u
+
+
+def find_links(parts, anchors=None):
+    """채팅 한 줄에서 링크를 찾음 → ([주소...], 주소 자리를 🔗로 줄인 parts).
+    anchors = 페이지가 링크로 그려 둔 것 [[주소, 보이는 글]]: 유튜브처럼 글이 '…'로 잘려 있어도 진짜 주소를 앎."""
+    urls, out, buf = [], [], []
+    left = [(str(a[0]), str(a[1])) for a in anchors or [] if isinstance(a, (list, tuple)) and len(a) == 2 and a[1]]
+
+    def flush():
+        t = "".join(buf)
+        buf.clear()
+        if not t:
+            return
+        res, pos = [], 0
+        for a in list(left):
+            i = t.find(a[1], pos)
+            if i < 0:
+                continue
+            u = clean_url(a[0])
+            left.remove(a)
+            if u:
+                res.append(scan(t[pos:i]))
+                urls.append(u)
+                res.append("🔗")
+                pos = i + len(a[1])
+        res.append(scan(t[pos:]))
+        out.append("".join(res))
+
+    def scan(t):
+        def one(m):
+            raw = _trim_url(m.group(0))
+            u = clean_url(raw)
+            if not u:
+                return m.group(0)
+            urls.append(u)
+            return "🔗" + m.group(0)[len(raw):]
+        return URL_RE.sub(one, t)
+    for x in parts or []:
+        if isinstance(x, str):
+            buf.append(x)
+        else:
+            flush()
+            out.append(x)
+    flush()
+    return list(dict.fromkeys(urls))[:5], out
+
+
+def load_links(n):
+    try:
+        with open(os.path.join(data_dir(), "links.json"), encoding="utf-8") as f:
+            lst = json.load(f)
+    except (OSError, ValueError):
+        return []
+    out = []
+    for x in lst if isinstance(lst, list) else []:
+        u = clean_url(x.get("u")) if isinstance(x, dict) and x.get("u") else ""
+        if u and x.get("s") in ("cz", "yt"):
+            try:
+                t = int(x.get("t") or 0)
+            except (TypeError, ValueError):
+                t = 0
+            out.append({"u": u, "n": str(x.get("n") or "")[:60], "s": x["s"], "t": t})
+    return out[-n:]
+
+
+def save_links(links):
+    p = os.path.join(data_dir(), "links.json")
+    try:
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump([{k: x[k] for k in ("u", "n", "s", "t")} for x in links], f, ensure_ascii=False, indent=1)
+        os.replace(p + ".tmp", p)
+    except OSError as e:
+        log(f"링크 저장 오류: {e!r}")
 
 
 def clean_words(lst, n=200):
@@ -1120,6 +1255,9 @@ SOURCE_JS = r"""
     })(el);
     return out;
   }
+  // 링크로 그려진 글: [진짜 주소, 보이는 글] (유튜브는 보이는 글을 '…'로 자름). 해시태그 · 멘션은 뺌
+  const links = el => [...el.querySelectorAll('a[href]')].filter(a => /^https?:/.test(a.href) && /[^\s.]\.[^\s.]|:\/\//.test(a.textContent))
+    .slice(0, 5).map(a => [a.href.slice(0, 4000), a.textContent.slice(0, 2000)]);
   const txt = ps => ps.map(x => typeof x === 'string' ? x : '').join('').trim();
   if (P === 'cz') {
     // 일반 채팅 + 후원 줄(닉네임에 _is_donation_ 이 붙은 상자). column-reverse: DOM 맨 앞이 최신
@@ -1182,7 +1320,7 @@ SOURCE_JS = r"""
       const p = parts(te);
       if (!p.length) return null;
       const mt = S.meta(el);
-      return {n: nk.textContent.trim(), c: ce ? ce.style.color : '', p: p, id: mt.id, t: mt.t, u: mt.u};
+      return {n: nk.textContent.trim(), c: ce ? ce.style.color : '', p: p, l: links(te), id: mt.id, t: mt.t, u: mt.u};
     };
     // 로그인하면 입력창이 PRE(contenteditable)로 바뀜. 로그인 전엔 textarea(_not_login_)
     S.input = () => document.querySelector('pre[class*="_input_"], [class*="_input_"][contenteditable]:not([contenteditable="false"])')
@@ -1218,7 +1356,7 @@ SOURCE_JS = r"""
       if (!ne || (!p.length && !a && !x)) return null;
       const t = el.getAttribute('author-type') || '';
       const us = +d.timestampUsec || 0;
-      return {n: ne.textContent.trim(), c: t === 'owner' ? '#ffd600' : t === 'moderator' ? '#5e84f1' : t === 'member' ? '#2ba640' : '', p: p, a: a, x: x, bc: bc,
+      return {n: ne.textContent.trim(), c: t === 'owner' ? '#ffd600' : t === 'moderator' ? '#5e84f1' : t === 'member' ? '#2ba640' : '', p: p, l: me ? links(me) : [], a: a, x: x, bc: bc,
               id: String(d.id || el.id || '').slice(0, 120), t: us ? Math.floor(us / 1000) : 0,
               u: String(d.authorExternalChannelId || '').slice(0, 80)};
     };
@@ -1571,14 +1709,14 @@ def covered_by_other(h, x, y):
     return False
 
 
-def probe_transparency(h, behind=None, at=None):
-    """behind = 점을 놓을 자리(이 창 바로 뒤, 기본은 오버레이), at = 볼 자리(창 안 좌표).
+def probe_transparency(h, behind=None, at=None, top=8):
+    """behind = 점을 놓을 자리(이 창 바로 뒤, 기본은 오버레이), at = 볼 자리(창 안 좌표), top = 맨 윗줄 점의 높이.
     {'v'': 'ok'|'opaque'|'unknown', 'pts': [...], 'why'}: 오버레이 뒤의 점이 비쳐 보이는지."""
     r = wintypes.RECT()
     user32.GetWindowRect(h, ctypes.byref(r))
     w, ht = r.right - r.left, r.bottom - r.top
-    pts = [(r.left + 8, r.top + 8), (r.right - 12, r.top + 8), (r.left + w // 2, r.top + 8),
-           (r.right - 12, r.top + ht // 3), (r.left + 8, r.top + ht // 3), (r.left + w // 2, r.top + ht // 2)]
+    pts = [(r.left + 8, r.top + top), (r.right - 12, r.top + top), (r.left + w // 2, r.top + top),
+           (r.right - 12, r.top + max(top, ht // 3)), (r.left + 8, r.top + max(top, ht // 3)), (r.left + w // 2, r.top + max(top, ht // 2))]
     if at is not None:
         pts = [(r.left + x, r.top + y) for x, y in at]
     S = 4
@@ -1776,8 +1914,9 @@ class Backdrop(threading.Thread):
         sx, sy = W / max(1.0, want[0]), H / max(1.0, want[1])
         rc = [(b[0] * sx - 3, b[1] * sy - 3, (b[0] + b[2]) * sx + 3, (b[1] + b[3]) * sy + 3) for b in want[2]]
         xs = (3, W - 4, W // 2, W // 4, W * 3 // 4)
+        top = self.app.strip_px()       # 맨 위 링크 띠 자리는 뺌
         out = [(x, H * i // 12) for i in range(1, 12) for x in xs
-               if not any(l <= x <= r and t <= H * i // 12 <= b for l, t, r, b in rc)]
+               if H * i // 12 > top and not any(l <= x <= r and t <= H * i // 12 <= b for l, t, r, b in rc)]
         return out[::max(1, len(out) // 6)][:6]
 
     def _draw(self, x0, y0, W, H, want):
@@ -1915,6 +2054,27 @@ html{--bgx:max(var(--bgo),.6)}
 #inp{width:100%;box-sizing:border-box;background:#111;color:#fff;border:1px solid #444;border-radius:5px;padding:6px 7px;font:14px 'Malgun Gothic',sans-serif;outline:none}
 #hint{font:11px 'Malgun Gothic',sans-serif;color:#aaa;margin-top:2px}
 html.idle:not(.chat):not(.edit) #wrap{opacity:0}
+/* 링크 보관함: 맨 위 얇은 띠. 새 링크는 10초만 주소를 보이고 아이콘 + 개수로 줄어듦. 클릭은 입력창/보관함을 연 동안만 */
+#lk{display:none;position:absolute;left:4px;top:4px;max-width:calc(100% - 8px);box-sizing:border-box;z-index:4;background:rgba(0,0,0,.82);border-radius:7px;overflow:hidden;
+ color:#fff;font:calc(12px * var(--fs))/1.45 'Malgun Gothic','맑은 고딕',sans-serif;opacity:var(--op);transition:opacity .5s ease;user-select:none;cursor:pointer}
+html.haslk:not(.edit) #lk,html.links #lk{display:block}
+html.idle:not(.chat):not(.edit) #lk{opacity:0}
+html.lkopen #lk{right:4px;opacity:1}
+html.lkonly #wrap{opacity:0;transition:none}
+#lkh{padding:calc(3px * var(--fs)) calc(9px * var(--fs));font-weight:bold}
+#lkh .u,.lkr .u{color:#7CC7FF}#lkh div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#lkh .m,.lkr .m{color:#c4c8ce;font-weight:normal;font-size:.88em}
+html.lkopen #lkh{display:flex;justify-content:space-between;border-bottom:1px solid #444}
+#lkl{display:none;max-height:45vh;overflow-y:auto}html.lkopen:not(.lksel) #lkl{display:block}
+.lkr{display:flex;align-items:center;gap:calc(7px * var(--fs));padding:calc(5px * var(--fs)) calc(9px * var(--fs))}
+.lkr:hover{background:#2b3a48}.lkr .u{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lkr .m{flex:none;max-width:45%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lkr .no{display:none;flex:none;min-width:1.5em;text-align:center;border:1px solid #666;border-radius:4px;font-size:.88em}html.links .lkr .no{display:block}
+#lkc{display:none;padding:calc(7px * var(--fs)) calc(9px * var(--fs))}html.lksel #lkc{display:block}
+#lkc .full{color:#7CC7FF;word-break:break-all;max-height:30vh;overflow-y:auto;margin:3px 0}#lkc .m,.lkn{color:#c4c8ce;font-size:.88em}
+#lkc button{font:inherit;color:#fff;background:#333;border:1px solid #666;border-radius:5px;padding:3px 10px;margin:6px 6px 0 0;cursor:pointer}
+#lkc button.go{background:#00c896;border-color:#00c896;color:#0b1f17;font-weight:bold}
+.lkn{padding:calc(5px * var(--fs)) calc(9px * var(--fs))}
 #toast{position:absolute;left:6px;bottom:6px;max-width:calc(100% - 12px);box-sizing:border-box;padding:4px 10px;border-radius:6px;background:rgba(0,0,0,.8);
  border-left:4px solid #00c896;color:#fff;font:bold calc(14px * var(--fs)) 'Malgun Gothic',sans-serif;opacity:0;transition:opacity .3s;pointer-events:none;z-index:5;
  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1929,6 +2089,7 @@ html.edit #grip{display:block;position:fixed;z-index:9;right:0;bottom:0;width:22
 </style></head><body>
 <div id="wrap"><div id="list" class="pane"></div><div id="pcz" class="pane"></div><div id="pyt" class="pane"></div></div>
 <div id="inbox"><div id="tgt"></div><input id="inp" maxlength="200" autocomplete="off" spellcheck="false"><div id="hint">Enter: 보내기 · Esc: 취소</div></div>
+<div id="lk"><div id="lkh"></div><div id="lkl"></div><div id="lkc"></div></div>
 <div id="toast"></div>
 <div id="bar" class="pywebview-drag-region">끌어서 이동 · 오른쪽 아래 모서리로 크기 조절</div>
 <div id="grip"></div>
@@ -1965,7 +2126,7 @@ function line(m){
   if(m.n){const n=document.createElement('span'); n.className='nk'; n.textContent=m.n; n.style.color=m.c||hue(m.n); n.style.setProperty('--uc',ucol(m)); hd.appendChild(n);}
   if(m.x==='mem'||m.x==='sub'){const a=document.createElement('span'); a.className='xl'; a.textContent=m.x==='mem'?'멤버십':'구독'; bd.appendChild(a);}
   if(m.a){const a=document.createElement('span'); a.className='amt'; a.textContent=m.a; bd.appendChild(a);}
-  for(const p of (m.p||[])){
+  for(const p of (m.pl||m.p||[])){
     if(typeof p==='string') bd.appendChild(document.createTextNode(p));
     else if(p&&p.i&&/^https:\/\//.test(p.i)){const im=document.createElement('img'); im.src=p.i; im.alt=p.a||''; im.referrerPolicy='no-referrer'; im.decoding='async'; if(p.z==='stk') im.className='stk';
       im.onerror=()=>{ if(im.alt) im.replaceWith(document.createTextNode(im.alt)); else im.remove(); }; bd.appendChild(im);}
@@ -2047,8 +2208,56 @@ ov.bdTick=function(){ const out=[], st=ov.style, base=BD_BASE[st];
   const sig=JSON.stringify(out)+innerWidth+'x'+innerHeight;
   if(sig!==ov.bdSig){ ov.bdSig=sig; try{ api().bd(innerWidth,innerHeight,out); }catch(e){ ov.bdSig=null; } } };
 setInterval(()=>ov.bdTick(),90);
-ov.setMode=function(m,t){
-  ov.mode=m; if(t) ov.target=t;
+// ---- 링크 보관함. 열려 있는 동안 새 링크가 와도 목록 순서를 바꾸지 않음 (누르려던 것이 밀리지 않게, 닫을 때 반영)
+const lkEl=document.getElementById('lk'), lkh=document.getElementById('lkh'), lkl=document.getElementById('lkl'), lkc=document.getElementById('lkc');
+const lk=ov.lk={items:[],max:5,rev:-1,open:false,sel:null,fresh:false,t:null,next:null};
+const lkMk=(t,c,x)=>{ const e=document.createElement(t); if(c) e.className=c; if(x!=null) e.textContent=x; return e; };
+const lkShort=u=>u.replace(/^https?:\/\/(www\.)?/i,'').replace(/\/$/,'');
+function lkTime(t){ if(!t) return ''; const d=new Date(t), n=new Date(); if(n-d<60000) return '방금';
+  const h=d.getHours(), s=(h<12?'오전 ':'오후 ')+(h%12||12)+':'+String(d.getMinutes()).padStart(2,'0');
+  return d.toDateString()===n.toDateString()?s:(d.getMonth()+1)+'/'+d.getDate()+' '+s; }
+ov.lkSet=function(items,max,rev,fresh){ if(rev<lk.rev) return; lk.rev=rev;
+  if(lk.open){ lk.next=[items,max]; return; }
+  lk.items=items; lk.max=max;
+  if(fresh&&items.length){ lk.fresh=true; clearTimeout(lk.t); lk.t=setTimeout(()=>{ lk.fresh=false; ov.lkDraw(); },10000); }
+  ov.lkDraw(); };
+ov.lkDraw=function(){ const L=lk.items, C=H.classList;
+  C.toggle('haslk',L.length>0); C.toggle('lkopen',lk.open); C.toggle('lksel',lk.open&&!!lk.sel);
+  lkh.textContent=''; lkl.textContent=''; lkc.textContent='';
+  if(!lk.open){
+    if(lk.fresh&&L.length){ const a=lkMk('div',null,'🔗 '); a.appendChild(lkMk('span','u',lkShort(L[0].u))); lkh.appendChild(a);
+      lkh.appendChild(lkMk('div','m',[L[0].n,'방금',L.length>1?'외 '+(L.length-1)+'개':''].filter(Boolean).join(' · '))); }
+    else lkh.appendChild(lkMk('div',null,'🔗 '+L.length));
+  } else {
+    lkh.appendChild(lkMk('span',null,'🔗 링크 '+L.length+'/'+lk.max)); lkh.appendChild(lkMk('span',null,'▴'));
+    if(lk.sel){ const x=lk.sel; lkc.appendChild(lkMk('div',null,'이 링크를 열까요?')); lkc.appendChild(lkMk('div','full',x.u));
+      lkc.appendChild(lkMk('div','m',[x.n,x.s==='yt'?'유튜브':'치지직',lkTime(x.t)].filter(Boolean).join(' · ')));
+      const k=ov.mode==='links', g=lkMk('button','go','브라우저로 열기'+(k?' (Enter)':'')), n=lkMk('button',null,'취소'+(k?' (Esc)':''));
+      g.tabIndex=n.tabIndex=-1; g.onclick=()=>ov.lkGo(); n.onclick=()=>{ lk.sel=null; ov.lkDraw(); }; lkc.appendChild(g); lkc.appendChild(n); }
+    else { if(!L.length) lkl.appendChild(lkMk('div','lkn','아직 모은 링크가 없어요'));
+      L.forEach((x,i)=>{ const r=lkMk('div','lkr'); r.appendChild(lkMk('span','no',i<9?i+1:'·')); r.appendChild(lkMk('span','u',lkShort(x.u)));
+        r.appendChild(lkMk('span','m',[x.n,lkTime(x.t)].filter(Boolean).join(' · '))); r.onclick=()=>{ lk.sel=x; ov.lkDraw(); }; lkl.appendChild(r); });
+      if(ov.mode==='links') lkl.appendChild(lkMk('div','lkn',(L.length?'숫자 키나 클릭으로 고르기 · ':'')+'Esc: 닫기')); } }
+  ov.lkLayout(); };
+ov.lkLayout=function(){ document.getElementById('wrap').style.top=lkEl.offsetHeight?(lkEl.offsetTop+lkEl.offsetHeight+4)+'px':''; };
+new ResizeObserver(()=>ov.lkLayout()).observe(lkEl);
+ov.lkOpen=function(on){ lk.open=!!on; lk.sel=null; if(on) lk.fresh=false;
+  else if(lk.next){ [lk.items,lk.max]=lk.next; lk.next=null; } ov.lkDraw(); };
+ov.lkToggle=function(){ ov.lkOpen(!lk.open); };
+ov.lkGo=function(){ const x=lk.sel; if(!x) return; lk.sel=null; ov.lkDraw(); try{ api().open_link(x.id); }catch(e){} };
+// 누를 때 입력창이 포커스를 잃지 않게 (쓰던 글 · 한글 조합 유지)
+lkEl.addEventListener('mousedown',e=>e.preventDefault());
+lkh.addEventListener('click',()=>{ if(ov.mode==='links') api().links_done(); else if(ov.mode==='chat') ov.lkToggle(); });
+// 숫자 · Enter · Esc는 보관함만 따로 열었을 때만. 채팅 입력 중의 키는 건드리지 않음
+document.addEventListener('keydown',e=>{ if(ov.mode!=='links'||e.repeat||e.ctrlKey||e.altKey||e.metaKey) return;
+  const d=/^(?:Digit|Numpad)([1-9])$/.exec(e.code);
+  if(e.key==='Escape'){ e.preventDefault(); if(lk.sel){ lk.sel=null; ov.lkDraw(); } else api().links_done(); }
+  else if(e.key==='Enter'){ e.preventDefault(); ov.lkGo(); }
+  else if(d&&lk.items[d[1]-1]){ e.preventDefault(); lk.sel=lk.items[d[1]-1]; ov.lkDraw(); } });
+ov.setMode=function(m,t,only){
+  const was=ov.mode; ov.mode=m; if(t) ov.target=t;
+  H.classList.toggle('links',m==='links'); H.classList.toggle('lkonly',m==='links'&&!!only);
+  if(m!==was) ov.lkOpen(m==='links');
   H.classList.toggle('chat',m==='chat'); H.classList.toggle('edit',m==='edit');
   if(m==='chat'){ inbox.classList.toggle('yt',ov.target==='yt'); document.getElementById('tgt').textContent=(ov.target==='yt'?'유튜브':'치지직')+' 채팅에 보내기';
     inp.value=''; setTimeout(()=>inp.focus(),20); setTimeout(()=>inp.focus(),200); }
@@ -2376,6 +2585,12 @@ class OverlayApi:
     def send(self, target, text):
         self._app.send_async(target, text)
 
+    def open_link(self, lid):
+        self._app.open_link(lid)
+
+    def links_done(self):
+        self._app.exit_links()
+
     def native_resize(self):
         self._app.native_resize()
 
@@ -2518,6 +2733,14 @@ class SettingsApi:
                 self._app.cfg[key] = max(lo, min(hi, int(float(value))))
             except (TypeError, ValueError):
                 return self._app.cfg[key]
+        elif key == "link_max":
+            try:
+                self._app.cfg[key] = max(1, min(LINK_MAX, int(float(value))))
+            except (TypeError, ValueError):
+                return self._app.cfg[key]
+            save_config(self._app.cfg)
+            self._app.trim_links()
+            return self._app.cfg[key]
         elif key == "trans_method":
             if value not in TRANS_METHODS:
                 return self._app.cfg[key]
@@ -2557,6 +2780,10 @@ class SettingsApi:
         self._app._flt_build()
         self._app.push_cfg()
         return self._app.cfg[key]
+
+    def clear_links(self):
+        self._app.trim_links(0)
+        return True
 
     # ---- 필터
     def filter_state(self):
@@ -2715,6 +2942,14 @@ class App:
         self.senders = collections.OrderedDict()
         self.flt_count = 0
         self._flt_build()
+        # v3.9 링크 보관함 (오래된 것 → 새 것 순서)
+        self.link_lock = threading.Lock()
+        self.link_seq = self.link_rev = 0
+        self.links = load_links(self.cfg["link_max"])
+        self.link_pool = collections.OrderedDict()     # 번호 → 주소. 목록을 보는 사이 밀려난 링크도 열 수 있게 조금 더 기억
+        for x in self.links:
+            self._link_id(x)
+        self.links_rehide = False     # 숨겨 둔 오버레이를 보관함 때문에 잠깐 보인 것 → 닫으면 다시 숨김
 
         # 치지직 주소
         cz = normalize_chzzk(self.cfg.get("chzzk_input")) if self.cfg.get("cz_enabled") else ""
@@ -2841,6 +3076,8 @@ class App:
                         self.enter_chat(cmd.split()[1])
                     elif cmd == "done":
                         self.exit_chat()
+                    elif cmd == "links":
+                        self.enter_links()
                     elif cmd.startswith("set "):       # 설정값 바꾸기 (설정창과 같은 경로)
                         _, k, v = cmd.split(" ", 2)
                         log(f"[debug] set {k} -> {SettingsApi(self).set_value(k, json.loads(v))}")
@@ -2952,6 +3189,7 @@ class App:
             for m in msgs:
                 self._ov_js(f"ov.sys({json.dumps(m)})")
         self._ov_js(f"ov.setMode({json.dumps(self.mode)}, {json.dumps(self.target)})")
+        self.push_links()
 
     def _place(self):
         rect = self.cfg.get("rect")
@@ -3026,12 +3264,20 @@ class App:
             self._ui(lambda f: user32.RedrawWindow(self.hwnd, None, None, 0x1 | 0x4 | 0x80 | 0x100) and True)
         return True
 
+    def strip_px(self):
+        """맨 위 링크 띠(접힌 상태)가 차지할 수 있는 높이. 불투명한 띠를 '투명 안 됨'으로 잘못 보지 않게 확인할 때 뺌."""
+        try:
+            dpi = int(user32.GetDpiForWindow(wintypes.HWND(self.hwnd))) or 96
+        except Exception:  # noqa
+            dpi = 96
+        return int((10 + 48 * self.cfg["font_scale"] / 100) * dpi / 96)
+
     def _trans_probe(self, reason):
         if not (self.hwnd and self.visible and self.mode == "view" and user32.IsWindowVisible(self.hwnd)):
             return {"v": "unknown", "why": "hidden", "pts": []}
         self.backdrop.hold = True
         try:
-            r = probe_transparency(self.hwnd)
+            r = probe_transparency(self.hwnd, top=self.strip_px() + 8)
         finally:
             self.backdrop.hold = False
         rec = {"at": time.strftime("%H:%M:%S"), "reason": reason, "method": self.trans_now, "key": self.trans_key,
@@ -3529,6 +3775,9 @@ class App:
             item = {"s": p, "n": str(m.get("n", ""))[:60], "c": str(m.get("c", ""))[:40],
                     "a": str(m.get("a", ""))[:30], "p": m.get("p") or [],
                     "id": str(m.get("id") or "")[:120], "u": str(m.get("u") or "")[:80]}
+            urls, short = find_links(item["p"], m.get("l"))
+            if urls:
+                item["pl"] = short      # 오버레이에는 주소 대신 🔗 (송출 화면과 기록은 원래 글 그대로)
             x = str(m.get("x") or "")
             if x in ("don", "stk", "mem", "sub"):
                 item["x"] = x
@@ -3576,6 +3825,8 @@ class App:
                 log(f"{p}: 후원/특별 줄 x={item['x']} 금액={item.get('a') or '-'} 강조={'예' if item.get('pin') else '아니오'}"
                     f" 이미지={sum(1 for z in item['p'] if isinstance(z, dict))}")
             out.append(item)
+            if urls:
+                self.add_links(item, urls, init)
         for oldk, item in reps:
             i = next((i for i, o in enumerate(out) if o["k"] == oldk), None)
             if i is not None:        # 임시 줄과 확정 줄이 한 묶음으로 같이 들어온 경우
@@ -3593,6 +3844,101 @@ class App:
             for item in out:
                 self.seq += 1
                 self.buf.append([now_m, item["t"] or int(now_w * 1000), self.seq, item])
+
+    # ---------------- 링크 보관함
+    def _link_id(self, x):
+        self.link_seq += 1
+        x["id"] = self.link_seq
+        self.link_pool[x["id"]] = x["u"]
+        while len(self.link_pool) > 200:
+            self.link_pool.popitem(last=False)
+
+    def add_links(self, item, urls, init=False):
+        """걸러진 뒤 화면에 나가는 채팅의 링크만 모음. 같은 주소가 또 올라오면 맨 위로 옮김."""
+        fresh = False
+        with self.link_lock:
+            for u in urls:
+                old = next((x for x in self.links if x["u"] == u), None)
+                if old and init:        # 다시 불러온 지난 채팅
+                    continue
+                if old:
+                    self.links.remove(old)
+                x = {"u": u, "n": item["n"], "s": item["s"], "t": item["t"] or int(time.time() * 1000)}
+                self._link_id(x)
+                self.links.append(x)
+                fresh = True
+            if not fresh:
+                return
+            if init:
+                self.links.sort(key=lambda x: x["t"])
+            del self.links[:-self.cfg["link_max"]]
+            save_links(self.links)
+        self.push_links(fresh=not init)
+
+    def trim_links(self, n=None):
+        with self.link_lock:
+            n = self.cfg["link_max"] if n is None else n
+            self.links = self.links[-n:] if n else []
+            save_links(self.links)
+        self.push_links()
+
+    def push_links(self, fresh=False):
+        with self.link_lock:
+            self.link_rev += 1
+            args = [[dict(x) for x in reversed(self.links)], self.cfg["link_max"], self.link_rev, bool(fresh)]
+        self._ov_js("ov.lkSet(" + ", ".join(json.dumps(a, ensure_ascii=False) for a in args) + ")")
+
+    def open_link(self, lid):
+        url = clean_url(self.link_pool.get(lid) or "") if isinstance(lid, int) and lid in self.link_pool else ""
+        if not url:
+            return
+        try:
+            os.startfile(url)       # http(s)만 → 기본 브라우저
+        except OSError as e:
+            log(f"링크 열기 오류: {e!r}")
+            self._ov_js(f"ov.toast({json.dumps('링크를 열지 못했어요')}, 4000, true)")
+            return
+        # 보관함만 연 것이면 닫음 (게임을 앞으로 되돌리면 브라우저가 가려지니 그대로 둠). 채팅 입력 중이면 입력창 유지
+        self.exit_links(restore=False)
+
+    def enter_links(self):
+        """보관함만 열기/닫기 (단축키). 채팅 입력 중이면 쓰던 글을 두고 목록만 펼침."""
+        with self.lock:
+            if not self.hwnd:
+                return
+            if self.mode == "links":
+                return self.exit_links()
+            if self.mode == "chat":
+                return self._ov_js("ov.lkToggle()")
+            fg = user32.GetForegroundWindow()
+            if fg and fg != self.hwnd:
+                self.prev_hwnd = fg
+            if self.mode == "edit":
+                self.set_mode("view")
+            self.links_rehide = not self.visible
+            if not self.visible:
+                self.visible = True
+                user32.ShowWindow(self.hwnd, SW_SHOWNA)
+            self.mode = "links"
+            self._apply_style()
+            self._ov_js(f"ov.setMode('links', null, {json.dumps(self.links_rehide)})")
+            force_foreground(self.hwnd)
+            self._focus_overlay()
+
+    def exit_links(self, restore=True):
+        with self.lock:
+            if self.mode != "links":
+                return
+            self.mode = "view"
+            self._ov_js("ov.setMode('view')")
+            self._apply_style()
+            if self.links_rehide:
+                self.links_rehide = False
+                self.visible = False
+                user32.ShowWindow(self.hwnd, SW_HIDE)
+                self.backdrop.poke()
+            if restore and self.prev_hwnd and user32.IsWindow(self.prev_hwnd):
+                force_foreground(self.prev_hwnd)
 
     def _emit(self, items, init=False):
         self.history.extend(items)
@@ -4093,6 +4439,8 @@ class App:
                     threading.Thread(target=self.cycle_view, daemon=True).start()
                 elif hid == ID_BUG:
                     threading.Thread(target=self.capture_bug_hotkey, daemon=True).start()
+                elif hid == ID_LINK:
+                    self.enter_links()
                 elif PRESET_HID < hid <= PRESET_HID + 9:
                     threading.Thread(target=self.preset_op, args=("apply", hid - PRESET_HID - 1),
                                      kwargs={"from_hotkey": True}, daemon=True).start()
@@ -4125,6 +4473,7 @@ class App:
                 return
             if self.mode == "chat":
                 self.exit_chat()
+            self.exit_links()
             self.visible = not self.visible
             user32.ShowWindow(self.hwnd, SW_SHOWNA if self.visible else SW_HIDE)
             self.backdrop.poke()
@@ -4152,20 +4501,23 @@ class App:
                 user32.ShowWindow(self.hwnd, SW_SHOWNA)
             if self.mode == "edit":
                 self.set_mode("view")
+            self.links_rehide = False
             self.mode = "chat"
             self.target = p
             self._apply_style()
             self._ov_js(f"ov.setMode('chat', {json.dumps(p)})")
             force_foreground(self.hwnd)
-
-            def focus(f):
-                f.Activate()
-                wv = getattr(f, "webview", None)
-                if wv is not None:
-                    wv.Focus()
-            self._ui(focus)
+            self._focus_overlay()
             self._ov_js(f"ov.setMode('chat', {json.dumps(p)})")
             log(f"채팅 입력 시작 {p} (이전 창={self.prev_hwnd}, 활성창={user32.GetForegroundWindow()})")
+
+    def _focus_overlay(self):
+        def focus(f):
+            f.Activate()
+            wv = getattr(f, "webview", None)
+            if wv is not None:
+                wv.Focus()
+        self._ui(focus)
 
     def exit_chat(self):
         with self.lock:
@@ -5084,6 +5436,7 @@ footer .new{color:var(--amber);font-weight:700}
   <div class="krow"><span class="kl">치지직 채팅 입력</span><kbd id="k_chat_cz_hotkey"></kbd><button class="btn sm" onclick="cap('chat_cz_hotkey')">변경</button></div>
   <div class="krow"><span class="kl">유튜브 채팅 입력</span><kbd id="k_chat_yt_hotkey"></kbd><button class="btn sm" onclick="cap('chat_yt_hotkey')">변경</button></div>
   <div class="krow"><span class="kl">보기 모드 바꾸기 <span style="font-size:11px;color:var(--mut)">(혼합 → 위아래 → 좌우 → 치지직만 → 유튜브만)</span></span><kbd id="k_view_hotkey"></kbd><button class="btn sm" onclick="cap('view_hotkey')">변경</button></div>
+  <div class="krow"><span class="kl">링크 보관함 열기 / 닫기</span><kbd id="k_link_hotkey"></kbd><button class="btn sm" onclick="cap('link_hotkey')">변경</button></div>
   <div class="krow"><span class="kl">방금 이상했어 (기록 저장)</span><kbd id="k_bug_hotkey"></kbd><button class="btn sm" onclick="cap('bug_hotkey')">변경</button></div>
   <div class="krow"><span class="kl">프리셋 1~9 전환</span><select class="inp" id="preset_hk_mod"></select><span style="font-size:12px;color:var(--sub)">+ 1~9</span><button class="sw" id="preset_hotkeys" aria-label="프리셋 단축키 켜기/끄기"></button></div>
  </div>
@@ -5128,6 +5481,12 @@ footer .new{color:var(--amber);font-weight:700}
  <div class="box">
   <div class="swrow"><span class="t"><b>오래된 줄 서서히 사라지기</b><span>정한 시간이 지난 줄은 1초 동안 흐려지며 사라져요. 입력창을 열거나 위치를 조정할 땐 모두 다시 보여요.</span></span><button class="sw" id="fade_old" aria-label="오래된 줄 사라지기 켜기/끄기"></button></div>
   <div class="row" id="fdrow" style="font-size:12px;color:var(--sub)"><label for="fade_sec">사라지기까지</label><input class="inp num" type="number" id="fade_sec" min="5" max="120"><span>초 (5~120)</span></div>
+ </div>
+ <div class="box">
+  <div class="swrow"><span class="t"><b>링크 보관 개수</b><span>채팅에 올라온 링크를 모아 둬요. 다 차면 가장 오래된 링크부터 지워져요.</span></span>
+   <span class="row"><button class="btn sm" onclick="stepLink(-1)" aria-label="하나 줄이기">−</button><input class="inp num" type="number" id="link_max" min="1" max="30" aria-label="링크 보관 개수"><button class="btn sm" onclick="stepLink(1)" aria-label="하나 늘리기">+</button></span></div>
+  <div class="row"><button class="btn sm" onclick="clearLinks()">모은 링크 모두 지우기</button><span class="msg" id="lkmsg"></span></div>
+  <p class="note">채팅 입력 중에 오버레이 맨 위 🔗를 누르거나 <b id="lkhk"></b>로 열어요.</p>
  </div>
  <div class="box">
   <div class="sec"><h2>위치 · 크기</h2><button class="btn sm" id="editbtn" onclick="toggleEdit()">위치·크기 조정 시작</button></div>
@@ -5256,7 +5615,7 @@ footer .new{color:var(--amber);font-weight:700}
 <footer><span>창을 닫아도 트레이에서 계속 실행돼요</span><span id="upd">새 버전 확인 중…</span></footer>
 <script>
 function api(){ return window.pywebview.api; }
-const HK=['toggle_hotkey','chat_cz_hotkey','chat_yt_hotkey','view_hotkey','bug_hotkey'];
+const HK=['toggle_hotkey','chat_cz_hotkey','chat_yt_hotkey','view_hotkey','bug_hotkey','link_hotkey'];
 const PN={cz:'치지직',yt:'유튜브'};
 let state=null, capKey=null, editing=false, stat=null;
 function $(id){ return document.getElementById(id); }
@@ -5291,6 +5650,7 @@ function render(){ const c=state.cfg;
  document.querySelectorAll('#vseg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(c.view_mode||'mix')));
  $('vhk').textContent='· '+c.view_hotkey+'로 바꾸기'; $('bughk').textContent=c.bug_hotkey;
  $('fair_share').classList.toggle('on',c.fair_share!==false);
+ if(document.activeElement!==$('link_max')) $('link_max').value=c.link_max; $('lkhk').textContent=c.link_hotkey;
  $('auto_hide').classList.toggle('on',!!c.auto_hide); $('ahrow').style.opacity=c.auto_hide?1:.45; $('auto_hide_sec').value=c.auto_hide_sec;
  const sel=$('preset_hk_mod'); if(!sel.options.length) for(const m of state.mods){ const o=el('option',null,m); o.value=m; sel.appendChild(o); }
  sel.value=c.preset_hk_mod; $('preset_hotkeys').classList.toggle('on',!!c.preset_hotkeys);
@@ -5477,6 +5837,10 @@ $('fade_sec').addEventListener('change', async e=>{ const v=await api().set_valu
 for(const k of ['show_badge','edge_ua_login']) $(k).addEventListener('change', e=>{ api().set_value(k, e.target.checked); state.cfg[k]=e.target.checked; });
 document.querySelectorAll('#vseg button').forEach(b=>b.onclick=async ()=>{ const v=await api().set_value('view_mode', b.dataset.v); state.cfg.view_mode=v; render(); });
 $('fair_share').onclick=async ()=>{ const v=!(state.cfg.fair_share!==false); await api().set_value('fair_share', v); state.cfg.fair_share=v; render(); };
+async function setLink(n){ const v=await api().set_value('link_max', n); if(v!=null){ $('link_max').value=v; state.cfg.link_max=v; } }
+function stepLink(d){ setLink(Math.max(1,Math.min(30,state.cfg.link_max+d))); }
+$('link_max').addEventListener('change', e=>setLink(e.target.value));
+async function clearLinks(){ await api().clear_links(); setMsg('lkmsg','지웠어요',true); setTimeout(()=>setMsg('lkmsg','',null),3000); }
 async function bugReport(){ const b=$('bugbtn'); b.disabled=true; setMsg('bugmsg','저장 중…',null);
  try{ const r=await api().bug_report(); const m=$('bugmsg');
   if(r.ok){ m.className='msg ok'; m.textContent='저장했어요: '+r.path; const a=el('a',null,'열기'); a.onclick=()=>api().open_bug(r.path); m.appendChild(a); }
