@@ -37,7 +37,7 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
-APP_VERSION = "3.9.1"
+APP_VERSION = "3.9.2"
 REPO = "tsoul1/chzzk-chat-overlay"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
@@ -1436,12 +1436,33 @@ SOURCE_JS = r"""
   };
   S.posted = function(t) {   // 최근 채팅 줄 중에 방금 보낸 글이 있는지
     const items = S.items().slice(-15);
-    return items.some(el => { const m = S.extract(el); return m && !m.skip && txt(m.p).replace(/\s+/g, ' ') === t.trim().replace(/\s+/g, ' '); });
+    return items.some(el => { const m = S.extract(el); return m && !m.skip && !S.before.has(S.key(el) || el) && txt(m.p).replace(/\s+/g, ' ') === t.trim().replace(/\s+/g, ' '); });
+  };
+  // 보내기 직전에 이미 있던 줄: 같은 글(같은 링크)을 다시 보낼 때 예전 줄을 '보내졌다'고 착각하지 않게
+  S.before = new Set();
+  S.markBefore = function() { S.before = new Set(S.items().map(el => S.key(el) || el)); };
+  // 치지직: 링크가 든 글을 보내면 "외부 링크가 포함되어 있습니다" 확인 창(취소 / 등록하기)이 떠야 보내짐.
+  // 클래스 이름은 자주 바뀌어서 글자로 찾음. 버튼 둘과 안내 글이 다 있는 이 창만 건드림 (규칙 동의 등 다른 창은 그대로)
+  S.linkDlg = function(yes) {
+    if (P !== 'cz') return false;
+    const vis = e => e.getClientRects().length > 0, label = e => e.textContent.replace(/\s+/g, '');
+    const btns = [...document.querySelectorAll('button, [role=button]')].filter(vis);
+    for (const ok of btns.filter(b => label(b) === '등록하기')) {
+      for (let box = ok.parentElement, i = 0; box && box !== document.body && i < 6; box = box.parentElement, i++) {
+        const no = btns.find(b => box.contains(b) && label(b) === '취소');
+        if (!no) continue;
+        if (box.contains(S.input())) break;
+        if (!/외부링크가포함/.test(label(box))) continue;
+        (yes ? ok : no).click();
+        return true;
+      }
+    }
+    return false;
   };
   S.diag = function() {
     const b = S.sendBtn();
     const dl = [...document.querySelectorAll('[role=dialog],[role=alertdialog],[class*="_modal_"],[class*="_dialog_"],[class*="_agree"],[class*="popup_layer"],[class*="_tooltip_"]')]
-      .filter(e => e.offsetParent !== null).map(e => e.innerText.replace(/\s+/g, ' ').slice(0, 120));
+      .filter(e => e.getClientRects().length > 0).map(e => e.innerText.replace(/\s+/g, ' ').slice(0, 120));
     return 'btn=' + (b ? ('disabled=' + b.disabled) : 'none') + ' val=' + JSON.stringify((S.getVal() || '').slice(0, 40)) + ' dialogs=' + JSON.stringify(dl);
   };
   S.clickSend = function() { const b = S.sendBtn(); if (b && !b.disabled) { b.click(); return true; } return false; };
@@ -4339,6 +4360,7 @@ class App:
         if not self.src_url.get(p):
             return "nosource"
         w = self.src[p]
+        w.evaluate_js("window.__src && window.__src.linkDlg(false)")   # 전에 남은 링크 확인 창이 있으면 닫기
         r = w.evaluate_js("window.__src ? window.__src.focusInput() : 'noscript'")
         if r not in ("ok", "ok-nofocus"):
             return r or "noscript"
@@ -4358,16 +4380,14 @@ class App:
                 w.evaluate_js("window.__src.clear()")
                 return "insertfail"
         time.sleep(0.1)
+        w.evaluate_js("window.__src.markBefore()")
         w.evaluate_js("window.__src.clickSend()")
-        tj = json.dumps(text)
-        for _ in range(12):
-            time.sleep(0.2)
-            if not (w.evaluate_js("window.__src.getVal()") or "").strip():
-                return "ok"
-            if w.evaluate_js(f"window.__src.posted({tj})"):   # 보내졌는데 입력창만 안 비워진 경우: 두 번 보내지 않게
-                w.evaluate_js("window.__src.clear()")
-                return "ok"
+        r = self._wait_sent(p, text)
+        if r == "ok":
+            return r
         log(f"보내기 {p}: 버튼 후 상태 {w.evaluate_js('window.__src.diag()')}")
+        if r == "confirmed":   # [등록하기]까지 눌렀는데 확인이 안 됨: Enter로 또 보내면 두 번 올라갈 수 있어서 그만둠
+            return self._send_giveup(p)
         # 버튼이 안 먹으면 Enter 키
         w.evaluate_js("window.__src.input() && window.__src.input().focus()")
         for t in ("rawKeyDown", "char", "keyUp"):
@@ -4375,14 +4395,36 @@ class App:
             if t == "char":
                 prm["text"] = "\r"
             self._cdp(p, "Input.dispatchKeyEvent", prm)
-        for _ in range(12):
+        if self._wait_sent(p, text) == "ok":
+            return "ok"
+        log(f"보내기 {p}: Enter 후 상태 {w.evaluate_js('window.__src.diag()')}")
+        return self._send_giveup(p)
+
+    def _wait_sent(self, p, text):
+        """보내졌는지 기다림. 치지직 링크 확인 창이 뜨면 [등록하기]를 한 번만 눌러 줌.
+        'ok' = 보내짐, 'confirmed' = 눌렀는데 보내졌는지 모름, 'no' = 안 보내짐"""
+        w = self.src[p]
+        tj = json.dumps(text)
+        confirmed = False
+        left = 12
+        while left > 0:
+            left -= 1
             time.sleep(0.2)
+            if not confirmed and w.evaluate_js("window.__src.linkDlg(true)"):
+                confirmed = True
+                left = 20
+                log(f"보내기 {p}: 링크 확인 창 [등록하기] 누름")
+                continue
             if not (w.evaluate_js("window.__src.getVal()") or "").strip():
                 return "ok"
-            if w.evaluate_js(f"window.__src.posted({tj})"):
+            if w.evaluate_js(f"window.__src.posted({tj})"):   # 보내졌는데 입력창만 안 비워진 경우: 두 번 보내지 않게
                 w.evaluate_js("window.__src.clear()")
                 return "ok"
-        log(f"보내기 {p}: Enter 후 상태 {w.evaluate_js('window.__src.diag()')}")
+        return "confirmed" if confirmed else "no"
+
+    def _send_giveup(self, p):
+        w = self.src[p]
+        w.evaluate_js("window.__src.linkDlg(false)")
         w.evaluate_js("window.__src.clear()")
         return "stuck"
 
