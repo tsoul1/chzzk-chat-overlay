@@ -2065,15 +2065,12 @@ html.lkonly #wrap{opacity:0;transition:none}
 #lkh .u,.lkr .u{color:#7CC7FF}#lkh div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #lkh .m,.lkr .m{color:#c4c8ce;font-weight:normal;font-size:.88em}
 html.lkopen #lkh{display:flex;justify-content:space-between;border-bottom:1px solid #444}
-#lkl{display:none;max-height:45vh;overflow-y:auto}html.lkopen:not(.lksel) #lkl{display:block}
+#lkl{display:none;max-height:45vh;overflow-y:auto}html.lkopen #lkl{display:block}
 .lkr{display:flex;align-items:center;gap:calc(7px * var(--fs));padding:calc(5px * var(--fs)) calc(9px * var(--fs))}
 .lkr:hover{background:#2b3a48}.lkr .u{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .lkr .m{flex:none;max-width:45%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .lkr .no{display:none;flex:none;min-width:1.5em;text-align:center;border:1px solid #666;border-radius:4px;font-size:.88em}html.links .lkr .no{display:block}
-#lkc{display:none;padding:calc(7px * var(--fs)) calc(9px * var(--fs))}html.lksel #lkc{display:block}
-#lkc .full{color:#7CC7FF;word-break:break-all;max-height:30vh;overflow-y:auto;margin:3px 0}#lkc .m,.lkn{color:#c4c8ce;font-size:.88em}
-#lkc button{font:inherit;color:#fff;background:#333;border:1px solid #666;border-radius:5px;padding:3px 10px;margin:6px 6px 0 0;cursor:pointer}
-#lkc button.go{background:#00c896;border-color:#00c896;color:#0b1f17;font-weight:bold}
+.lkn{color:#c4c8ce;font-size:.88em}
 .lkn{padding:calc(5px * var(--fs)) calc(9px * var(--fs))}
 #toast{position:absolute;left:6px;bottom:6px;max-width:calc(100% - 12px);box-sizing:border-box;padding:4px 10px;border-radius:6px;background:rgba(0,0,0,.8);
  border-left:4px solid #00c896;color:#fff;font:bold calc(14px * var(--fs)) 'Malgun Gothic',sans-serif;opacity:0;transition:opacity .3s;pointer-events:none;z-index:5;
@@ -2089,7 +2086,7 @@ html.edit #grip{display:block;position:fixed;z-index:9;right:0;bottom:0;width:22
 </style></head><body>
 <div id="wrap"><div id="list" class="pane"></div><div id="pcz" class="pane"></div><div id="pyt" class="pane"></div></div>
 <div id="inbox"><div id="tgt"></div><input id="inp" maxlength="200" autocomplete="off" spellcheck="false"><div id="hint">Enter: 보내기 · Esc: 취소</div></div>
-<div id="lk"><div id="lkh"></div><div id="lkl"></div><div id="lkc"></div></div>
+<div id="lk"><div id="lkh"></div><div id="lkl"></div></div>
 <div id="toast"></div>
 <div id="bar" class="pywebview-drag-region">끌어서 이동 · 오른쪽 아래 모서리로 크기 조절</div>
 <div id="grip"></div>
@@ -2209,8 +2206,8 @@ ov.bdTick=function(){ const out=[], st=ov.style, base=BD_BASE[st];
   if(sig!==ov.bdSig){ ov.bdSig=sig; try{ api().bd(innerWidth,innerHeight,out); }catch(e){ ov.bdSig=null; } } };
 setInterval(()=>ov.bdTick(),90);
 // ---- 링크 보관함. 열려 있는 동안 새 링크가 와도 목록 순서를 바꾸지 않음 (누르려던 것이 밀리지 않게, 닫을 때 반영)
-const lkEl=document.getElementById('lk'), lkh=document.getElementById('lkh'), lkl=document.getElementById('lkl'), lkc=document.getElementById('lkc');
-const lk=ov.lk={items:[],max:5,rev:-1,open:false,sel:null,fresh:false,t:null,next:null};
+const lkEl=document.getElementById('lk'), lkh=document.getElementById('lkh'), lkl=document.getElementById('lkl');
+const lk=ov.lk={items:[],max:5,rev:-1,open:false,goT:0,fresh:false,t:null,next:null};
 const lkMk=(t,c,x)=>{ const e=document.createElement(t); if(c) e.className=c; if(x!=null) e.textContent=x; return e; };
 const lkShort=u=>u.replace(/^https?:\/\/(www\.)?/i,'').replace(/\/$/,'');
 function lkTime(t){ if(!t) return ''; const d=new Date(t), n=new Date(); if(n-d<60000) return '방금';
@@ -2222,38 +2219,34 @@ ov.lkSet=function(items,max,rev,fresh){ if(rev<lk.rev) return; lk.rev=rev;
   if(fresh&&items.length){ lk.fresh=true; clearTimeout(lk.t); lk.t=setTimeout(()=>{ lk.fresh=false; ov.lkDraw(); },10000); }
   ov.lkDraw(); };
 ov.lkDraw=function(){ const L=lk.items, C=H.classList;
-  C.toggle('haslk',L.length>0); C.toggle('lkopen',lk.open); C.toggle('lksel',lk.open&&!!lk.sel);
-  lkh.textContent=''; lkl.textContent=''; lkc.textContent='';
+  C.toggle('haslk',L.length>0); C.toggle('lkopen',lk.open);
+  lkh.textContent=''; lkl.textContent='';
   if(!lk.open){
     if(lk.fresh&&L.length){ const a=lkMk('div',null,'🔗 '); a.appendChild(lkMk('span','u',lkShort(L[0].u))); lkh.appendChild(a);
       lkh.appendChild(lkMk('div','m',[L[0].n,'방금',L.length>1?'외 '+(L.length-1)+'개':''].filter(Boolean).join(' · '))); }
     else lkh.appendChild(lkMk('div',null,'🔗 '+L.length));
   } else {
     lkh.appendChild(lkMk('span',null,'🔗 링크 '+L.length+'/'+lk.max)); lkh.appendChild(lkMk('span',null,'▴'));
-    if(lk.sel){ const x=lk.sel; lkc.appendChild(lkMk('div',null,'이 링크를 열까요?')); lkc.appendChild(lkMk('div','full',x.u));
-      lkc.appendChild(lkMk('div','m',[x.n,x.s==='yt'?'유튜브':'치지직',lkTime(x.t)].filter(Boolean).join(' · ')));
-      const k=ov.mode==='links', g=lkMk('button','go','브라우저로 열기'+(k?' (Enter)':'')), n=lkMk('button',null,'취소'+(k?' (Esc)':''));
-      g.tabIndex=n.tabIndex=-1; g.onclick=()=>ov.lkGo(); n.onclick=()=>{ lk.sel=null; ov.lkDraw(); }; lkc.appendChild(g); lkc.appendChild(n); }
-    else { if(!L.length) lkl.appendChild(lkMk('div','lkn','아직 모은 링크가 없어요'));
+    if(!L.length) lkl.appendChild(lkMk('div','lkn','아직 모은 링크가 없어요'));
       L.forEach((x,i)=>{ const r=lkMk('div','lkr'); r.appendChild(lkMk('span','no',i<9?i+1:'·')); r.appendChild(lkMk('span','u',lkShort(x.u)));
-        r.appendChild(lkMk('span','m',[x.n,lkTime(x.t)].filter(Boolean).join(' · '))); r.onclick=()=>{ lk.sel=x; ov.lkDraw(); }; lkl.appendChild(r); });
-      if(ov.mode==='links') lkl.appendChild(lkMk('div','lkn',(L.length?'숫자 키나 클릭으로 고르기 · ':'')+'Esc: 닫기')); } }
+        r.appendChild(lkMk('span','m',[x.n,lkTime(x.t)].filter(Boolean).join(' · '))); r.title=x.u; r.onclick=()=>ov.lkGo(x); lkl.appendChild(r); });
+      if(ov.mode==='links') lkl.appendChild(lkMk('div','lkn',(L.length?'숫자 키나 클릭으로 고르기 · ':'')+'Esc: 닫기')); }
   ov.lkLayout(); };
 ov.lkLayout=function(){ document.getElementById('wrap').style.top=lkEl.offsetHeight?(lkEl.offsetTop+lkEl.offsetHeight+4)+'px':''; };
 new ResizeObserver(()=>ov.lkLayout()).observe(lkEl);
-ov.lkOpen=function(on){ lk.open=!!on; lk.sel=null; if(on) lk.fresh=false;
+ov.lkOpen=function(on){ lk.open=!!on; if(on) lk.fresh=false;
   else if(lk.next){ [lk.items,lk.max]=lk.next; lk.next=null; } ov.lkDraw(); };
 ov.lkToggle=function(){ ov.lkOpen(!lk.open); };
-ov.lkGo=function(){ const x=lk.sel; if(!x) return; lk.sel=null; ov.lkDraw(); try{ api().open_link(x.id); }catch(e){} };
+// 고르면 바로 기본 브라우저로. 두 번 눌러도 한 번만 열리게 함 (목록을 바로 접으면 두 번째 클릭이 빈 곳에 떨어져 입력창 포커스를 잃어서 조금 뒤에 접음)
+ov.lkGo=function(x){ const n=Date.now(); if(!x||n-lk.goT<800) return; lk.goT=n; if(ov.mode==='chat') setTimeout(()=>{ if(ov.mode==='chat') ov.lkOpen(false); },800); try{ api().open_link(x.id); }catch(e){} };
 // 누를 때 입력창이 포커스를 잃지 않게 (쓰던 글 · 한글 조합 유지)
 lkEl.addEventListener('mousedown',e=>e.preventDefault());
 lkh.addEventListener('click',()=>{ if(ov.mode==='links') api().links_done(); else if(ov.mode==='chat') ov.lkToggle(); });
-// 숫자 · Enter · Esc는 보관함만 따로 열었을 때만. 채팅 입력 중의 키는 건드리지 않음
+// 숫자 · Esc는 보관함만 따로 열었을 때만. 채팅 입력 중의 키는 건드리지 않음
 document.addEventListener('keydown',e=>{ if(ov.mode!=='links'||e.repeat||e.ctrlKey||e.altKey||e.metaKey) return;
   const d=/^(?:Digit|Numpad)([1-9])$/.exec(e.code);
-  if(e.key==='Escape'){ e.preventDefault(); if(lk.sel){ lk.sel=null; ov.lkDraw(); } else api().links_done(); }
-  else if(e.key==='Enter'){ e.preventDefault(); ov.lkGo(); }
-  else if(d&&lk.items[d[1]-1]){ e.preventDefault(); lk.sel=lk.items[d[1]-1]; ov.lkDraw(); } });
+  if(e.key==='Escape'){ e.preventDefault(); api().links_done(); }
+  else if(d&&lk.items[d[1]-1]){ e.preventDefault(); ov.lkGo(lk.items[d[1]-1]); } });
 ov.setMode=function(m,t,only){
   const was=ov.mode; ov.mode=m; if(t) ov.target=t;
   H.classList.toggle('links',m==='links'); H.classList.toggle('lkonly',m==='links'&&!!only);
