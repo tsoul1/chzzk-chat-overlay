@@ -3036,6 +3036,7 @@ class App:
         self.settings = webview.create_window(
             f"채팅 오버레이 v{APP_VERSION} - 설정", html=SETTINGS_HTML, js_api=SettingsApi(self),
             width=560, height=760, resizable=True, min_size=(480, 560), background_color="#111318")
+        self.overlay.events.before_show += self._capture_before_show
         self.overlay.events.loaded += self._on_loaded
         for p in ("cz", "yt"):
             self.src[p].events.loaded += (lambda p=p: self._src_loaded(p))
@@ -3256,6 +3257,19 @@ class App:
                 self._ui(lambda f: f.SetBounds(x, y, w, h))
 
     # ---------------- 방송 · 화면 캡처에서 숨기기
+    def _capture_before_show(self):
+        """창이 처음 보이기 전(UI 스레드)에 미리 숨김. 페이지를 다 읽은 뒤에 하면 그동안 회색 네모가 방송에 찍힘."""
+        form = self.overlay.native
+
+        def hide(*_):
+            try:
+                if self.cfg["hide_capture"] and capture_hide_supported():
+                    set_capture_hidden(int(form.Handle.ToInt64()), True)
+            except Exception as e:  # noqa
+                log(f"캡처에서 숨기기 오류: {e!r}")
+        form.HandleCreated += hide          # 창 핸들이 새로 만들어질 때마다 바로 다시 적용
+        hide()
+
     def _apply_capture(self):
         """오버레이 창 + 상자 배경 창에 적용. 창이 새로 만들어지면 풀리므로 _apply_style에서도 부름."""
         on = self.cfg["hide_capture"]
