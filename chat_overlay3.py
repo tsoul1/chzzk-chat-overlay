@@ -37,7 +37,7 @@ def uuid_hex():
 import webview
 
 APP_NAME = "치지직+유튜브 채팅 오버레이 3"
-APP_VERSION = "3.9.2"
+APP_VERSION = "3.10.0"
 REPO = "tsoul1/chzzk-chat-overlay"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 APP_ID = "ChzzkChatOverlay3"
@@ -58,6 +58,8 @@ DEFAULTS = {
     "opacity": 100,
     "trans_method": "auto",  # 투명 방식: auto / alpha(픽셀마다 알파) / compat(알파 + 창 섞어 그리기) / key(색 키, 예전 방식)
     "trans_good": "",        # 자동에서 지난번에 잘 된 방식
+    "back_bad": False,       # 상자 배경 창이 불투명하게 나온 PC (캡처에서 숨기는 동안엔 다시 확인할 수 없어서 기억해 둠)
+    "hide_capture": False,   # 게임 위 오버레이를 방송·녹화·화면 공유 등 화면 캡처에서 빼기 (내 모니터에는 보임)
     "max_lines": 15,
     "font_scale": 100,
     "show_badge": True,
@@ -328,6 +330,8 @@ def load_config():
             cfg[k] = max(lo, min(hi, int(cfg.get(k, DEFAULTS[k]))))
         except (TypeError, ValueError):
             cfg[k] = DEFAULTS[k]
+    cfg["hide_capture"] = bool(cfg.get("hide_capture", False))
+    cfg["back_bad"] = bool(cfg.get("back_bad", False))
     cfg["obs_enabled"] = bool(cfg.get("obs_enabled", False))
     cfg["obs_fade"] = bool(cfg.get("obs_fade", False))
     cfg["obs_sharp"] = bool(cfg.get("obs_sharp", True))
@@ -1653,6 +1657,9 @@ _sig(gdi32.CreateSolidBrush, wintypes.HANDLE, wintypes.DWORD)
 _sig(user32.FillRect, ctypes.c_int, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.HANDLE)
 _sig(gdi32.CreateDCW, wintypes.HDC, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p)
 _sig(gdi32.GetICMProfileW, wintypes.BOOL, wintypes.HDC, ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR)
+_sig(user32.SetWindowDisplayAffinity, wintypes.BOOL, HWND, wintypes.DWORD)
+_sig(user32.GetWindowDisplayAffinity, wintypes.BOOL, HWND, ctypes.POINTER(wintypes.DWORD))
+WDA_NONE, WDA_EXCLUDEFROMCAPTURE = 0x0, 0x11
 TRANS_METHODS = ("auto", "alpha", "compat", "key")
 TRANS_ORDER = ("alpha", "compat", "key")      # '자동'이 써 보는 순서
 TRANS_NAME = {"alpha": "알파", "compat": "호환", "key": "색 키"}
@@ -1670,6 +1677,27 @@ def no_system_backdrop(h):
     """Mica 끄기. pywebview는 윈도우 앱 색이 '어둡게'면 모든 창에 Mica를 켜는데, 그러면 투명한 곳이 온통 (32,32,32)로 막힘."""
     v = wintypes.DWORD(1)
     dwmapi.DwmSetWindowAttribute(h, 38, ctypes.byref(v), 4)
+
+
+def capture_hide_supported():
+    """윈도우 10 2004(빌드 19041)부터. 그 전 버전에서는 캡처에 검은 네모로 찍혀서 쓰지 않음."""
+    return sys.getwindowsversion().platform_version[2] >= 19041
+
+
+def capture_hidden(h):
+    v = wintypes.DWORD()
+    return bool(h and user32.GetWindowDisplayAffinity(h, ctypes.byref(v)) and v.value == WDA_EXCLUDEFROMCAPTURE)
+
+
+def set_capture_hidden(h, on):
+    """창을 화면 캡처에서 빼기 / 되돌리기. 됐으면 True."""
+    if capture_hidden(h) == on:
+        return True
+    ok = bool(user32.SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE if on else WDA_NONE))
+    err = ctypes.get_last_error()
+    ok = ok and capture_hidden(h) == on
+    log(f"캡처에서 숨기기 hwnd={h} {'켬' if on else '끔'} → {'됨' if ok else f'실패 (오류 {err})'}")
+    return ok
 
 
 def _rgb(c):
@@ -2762,7 +2790,8 @@ class SettingsApi:
             if value not in TRANS_METHODS:
                 return self._app.cfg[key]
             self._app.cfg[key] = value
-            self._app.cfg["trans_good"] = ""
+            if not self._app.cfg["hide_capture"]:       # 숨기는 동안엔 다시 확인할 수 없으니 잘 되던 방식을 잊지 않음
+                self._app.cfg["trans_good"] = ""
             self._app.trans_v, self._app.trans_warned = None, False
             save_config(self._app.cfg)
             threading.Thread(target=self._app.trans_ensure, args=("설정에서 바꿈", True), daemon=True).start()
@@ -2823,6 +2852,9 @@ class SettingsApi:
         return self._app.block_user(plat, str(u or ""), str(n or ""), bool(on))
 
     # ---- 방송 송출 (OBS)
+    def set_hide_capture(self, on):
+        return self._app.set_hide_capture(bool(on))
+
     def obs_state(self):
         return self._app.obs.state()
 
@@ -2930,6 +2962,8 @@ class App:
         self._nv_saved = None
         self.tray = Tray(self)
         self.backdrop = Backdrop(self)
+        self.backdrop.bad = self.cfg["hide_capture"] and self.cfg["back_bad"]
+        self.cap_err = ""             # 캡처에서 숨기기를 켰는데 적용하지 못한 이유
         self.obs = ObsServer(self)
         self.src_shown = {"cz": False, "yt": False}
         self.src_hwnd = {}
@@ -3221,7 +3255,42 @@ class App:
             if b and tuple(b) != (x, y, w, h):
                 self._ui(lambda f: f.SetBounds(x, y, w, h))
 
+    # ---------------- 방송 · 화면 캡처에서 숨기기
+    def _apply_capture(self):
+        """오버레이 창 + 상자 배경 창에 적용. 창이 새로 만들어지면 풀리므로 _apply_style에서도 부름."""
+        on = self.cfg["hide_capture"]
+        if on and not capture_hide_supported():
+            self.cap_err = "Windows 10 2004 이상에서만 쓸 수 있어요."
+            return False
+        ok = not self.hwnd or set_capture_hidden(self.hwnd, on)
+        self.cap_err = "" if ok or not on else "이 PC에서는 적용하지 못했어요. 방송에 오버레이가 보일 수 있어요."
+        bd = self.backdrop
+        if bd.hwnd and not set_capture_hidden(bd.hwnd, on) and on and ok and not bd.bad:
+            bd.bad = True           # 배경 창만 방송에 찍히지 않게, 상자를 오버레이 창 안에서 그림
+            bd.poke()
+            self.push_cfg()
+        return ok
+
+    def set_hide_capture(self, on):
+        with self.lock:
+            old = self.cfg["hide_capture"]
+            self.cfg["hide_capture"] = on
+            ok = self._apply_capture()
+            err = self.cap_err
+            if on and not ok:
+                self.cfg["hide_capture"] = False
+                self._apply_capture()
+            save_config(self.cfg)
+        if old and not on:          # 숨기는 동안 미뤄 둔 투명 확인을 다시 함
+            self.trans_v = None
+            self.backdrop.checked = None
+            self.backdrop.bad = False
+            self.push_cfg()
+            threading.Thread(target=self.trans_ensure, args=("캡처에서 숨기기 끔",), daemon=True).start()
+        return {"v": self.cfg["hide_capture"], "err": err}
+
     def on_backdrop_ready(self):
+        self._apply_capture()
         if self.ov_ready:
             self.push_cfg()
 
@@ -3244,6 +3313,7 @@ class App:
         else:
             ex &= ~(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
         _set_long(h, GWL_EXSTYLE, ex)
+        self._apply_capture()
         no_system_backdrop(h)
         if self.trans_now in ("alpha", "compat"):
             user32.SetLayeredWindowAttributes(h, 0, 255 if self.trans_now == "alpha" else 254, 2)     # 이게 없으면 레이어드 창이 아예 안 보임
@@ -3292,11 +3362,15 @@ class App:
     def _trans_probe(self, reason):
         if not (self.hwnd and self.visible and self.mode == "view" and user32.IsWindowVisible(self.hwnd)):
             return {"v": "unknown", "why": "hidden", "pts": []}
+        if self.cfg["hide_capture"]:        # 화면을 읽어도 오버레이가 안 찍혀서 늘 '투명함'으로 잘못 보임
+            return {"v": "skip", "why": "hide_capture", "pts": []}
         self.backdrop.hold = True
         try:
             r = probe_transparency(self.hwnd, top=self.strip_px() + 8)
         finally:
             self.backdrop.hold = False
+        if self.cfg["hide_capture"]:        # 확인하는 사이에 켬 → 결과를 믿을 수 없음
+            return {"v": "skip", "why": "hide_capture", "pts": []}
         rec = {"at": time.strftime("%H:%M:%S"), "reason": reason, "method": self.trans_now, "key": self.trans_key,
                "sys_backdrop": system_backdrop(self.hwnd), **r}
         try:
@@ -3349,9 +3423,9 @@ class App:
                         return
                     time.sleep(0.4)
                     v = self._trans_try(f"자동 전환 {m}")
-                    if v == "ok":
+                    if v in ("ok", "skip"):     # skip = 확인하는 사이에 캡처에서 숨기기를 켬
                         break
-                if v != "ok" and self.trans_now != first:
+                if v not in ("ok", "skip") and self.trans_now != first:
                     self._trans_apply(first)        # 다 안 되면 처음 방식으로 되돌림
                     v = "opaque"
             self.trans_v = v
@@ -3381,7 +3455,12 @@ class App:
                     r = probe_transparency(self.hwnd, bd.hwnd, at) if at else {"v": "unknown", "pts": [], "why": "moved"}
             finally:
                 bd.hold = False
+        if self.cfg["hide_capture"]:        # 확인하는 사이에 켬 → 결과를 믿을 수 없음
+            return
         bd.checked = r["v"]
+        if r["v"] in ("ok", "opaque") and self.cfg["back_bad"] != (r["v"] == "opaque"):
+            self.cfg["back_bad"] = r["v"] == "opaque"
+            save_config(self.cfg)
         rec = {"at": time.strftime("%H:%M:%S"), "reason": "상자 배경 창", "method": self.trans_now, **r}
         self.trans_log.append(rec)
         log(f"상자 배경 창 투명 확인: {json.dumps(rec, ensure_ascii=False)}")
@@ -3393,7 +3472,7 @@ class App:
 
     def _trans_loop(self):
         """켠 뒤 / 모니터·배율·해상도가 바뀐 뒤 / 못 봤을 때 다시 확인."""
-        last, due, tries, bdue = None, None, 0, 0.0
+        last, due, tries, bdue, cdue = None, None, 0, 0.0, 0.0
         while not self.quitting:
             time.sleep(0.5)
             try:
@@ -3410,6 +3489,12 @@ class App:
                 if system_backdrop(h) not in (None, 1):     # 윈도우 테마가 바뀌면 pywebview가 다시 켬
                     no_system_backdrop(h)
                     log("윈도우 창 배경(Mica) 다시 끔")
+                if self.cfg["hide_capture"] and now >= cdue and not (capture_hidden(h) and (not self.backdrop.hwnd or self.backdrop.bad
+                                                                            or capture_hidden(self.backdrop.hwnd))):
+                    if not self._apply_capture():       # 창이 다시 만들어지는 등으로 풀렸으면 다시 숨김
+                        if not cdue:
+                            self.notice("⚠ 오버레이를 방송에서 숨기지 못했어요 — 방송 화면에 보일 수 있어요", ms=15000)
+                        cdue = now + 30
                 if due and now >= due[0]:
                     why, due = due[1], None
                     self.trans_ensure(why)
@@ -3424,7 +3509,8 @@ class App:
 
     def trans_state(self):
         return {"want": self.cfg["trans_method"], "now": self.trans_now, "v": self.trans_v,
-                "boxes": "창 안" if self.backdrop.bad else "배경 창"}
+                "boxes": "창 안" if self.backdrop.bad else "배경 창",
+                "hide_capture": self.cfg["hide_capture"], "capture_hidden": capture_hidden(self.hwnd)}
 
     def trans_report(self):
         return {"state": self.trans_state(), "key": self.trans_key, "displays": display_info(),
@@ -4174,7 +4260,7 @@ class App:
         upd = {k: v for k, v in (self.update or {}).items() if k != "assets"}
         return {"src": src, "vis": self.visible, "upd": dict(upd, cur=current_version()),
                 "hk": self.cfg["toggle_hotkey"], "obs": self.obs.state(),
-                "trans": self.trans_state()}
+                "trans": self.trans_state(), "cap_err": self.cap_err}
 
     def refresh_names_async(self):
         threading.Thread(target=self._refresh_names, daemon=True).start()
@@ -5582,6 +5668,10 @@ footer .new{color:var(--amber);font-weight:700}
 <!-- 방송 송출 (OBS) -->
 <section class="pane" id="p-obs">
  <div class="box">
+  <div class="swrow"><span class="t"><b>게임 위 오버레이를 방송에서 숨기기</b><span>내 모니터에는 그대로 보이고, OBS 화면 캡처 · 녹화 · 화면 공유 · 스크린샷에는 안 찍혀요. 아래 'OBS로 채팅 송출'은 그대로 나가요.</span></span><button class="sw" id="hide_capture" aria-label="오버레이를 방송에서 숨기기 켜기/끄기"></button></div>
+  <div class="msg" id="capmsg"></div>
+ </div>
+ <div class="box">
   <div class="swrow"><span class="t"><b>OBS로 채팅 송출</b><span>내 컴퓨터 안에서만 열리는 채팅 페이지를 켜요. 다른 기기나 인터넷에선 열 수 없어요.</span></span><button class="sw" id="obs_enabled" aria-label="방송 송출 켜기/끄기"></button></div>
   <div class="row" style="font-size:12px"><span id="obsst" class="c-mut">○ 꺼짐</span><span id="obscl" class="c-mut"></span></div>
   <div class="row"><input class="inp obsurl" id="obsurl" readonly aria-label="송출 주소"><button class="btn sm pri" id="obscopy" onclick="obsCopy()">주소 복사</button><button class="btn sm" id="obsopen" onclick="obsOpen(false)">브라우저로 열기</button></div>
@@ -5728,7 +5818,9 @@ $('kw_self').onclick=async ()=>{ const v=!state.cfg.kw_self; await api().set_val
 $('bl_cmd').onclick=async ()=>{ const v=!state.cfg.bl_cmd; await api().set_value('bl_cmd', v); state.cfg.bl_cmd=v; renderDon(state.cfg); };
 for(const k of ['don_min','don_hold']) $(k).addEventListener('change', async e=>{ const v=await api().set_value(k, e.target.value); if(v!=null){ e.target.value=v; state.cfg[k]=v; } });
 // ---- 방송 송출
-function renderObs(c){ $('obs_enabled').classList.toggle('on',!!c.obs_enabled);
+$('hide_capture').onclick=async ()=>{ const r=await api().set_hide_capture(!state.cfg.hide_capture); if(!r) return; state.cfg.hide_capture=r.v; renderObs(state.cfg);
+ setMsg('capmsg', r.err || (r.v ? '켰어요. 방송 전에 OBS 미리보기에서 안 보이는지 한 번 확인하세요.' : '껐어요. 이제 화면 캡처에 오버레이도 찍혀요.'), !r.err); };
+function renderObs(c){ $('hide_capture').classList.toggle('on',!!c.hide_capture); $('obs_enabled').classList.toggle('on',!!c.obs_enabled);
  if(document.activeElement!==$('obs_port')) $('obs_port').value=c.obs_port;
  document.querySelectorAll('#obsstseg button').forEach(b=>b.classList.toggle('on',b.dataset.st===c.obs_style));
  document.querySelectorAll('#obsvseg button').forEach(b=>b.classList.toggle('on',b.dataset.v===c.obs_view));
@@ -5771,7 +5863,7 @@ function connText(s){
 function loginText(s){ const v = s.acct!==null&&s.acct!==undefined ? s.acct : s.logged;
  if(v===true) return ['● 로그인됨','c-ok']; if(v===false) return ['▲ 로그인 필요','c-warn']; return ['… 로그인 확인 중','c-mut']; }
 function renderSt(S){
- { const t=(S&&S.trans)||{}, n={alpha:'알파',compat:'호환',key:'색 키'}[t.now]; $('trst').textContent = !n ? '' : '· 지금 '+n+(t.v==='ok'?' (투명 확인됨)':t.v==='opaque'?' (⚠ 투명 안 됨)':''); } stat=S;
+ { const t=(S&&S.trans)||{}, n={alpha:'알파',compat:'호환',key:'색 키'}[t.now]; $('trst').textContent = !n ? '' : '· 지금 '+n+(t.v==='ok'?' (투명 확인됨)':t.v==='opaque'?' (⚠ 투명 안 됨)':''); } if(S&&S.cap_err&&state&&state.cfg.hide_capture) setMsg('capmsg','⚠ '+S.cap_err,false); stat=S;
  for(const p of ['cz','yt']){ const s=S.src[p]; const [t,c]=connText(s); const e=$('s'+p); e.textContent=t; e.className=c;
   e.title = s.conn==='lost' ? (s.reason||'')+' — 자동으로 다시 연결 중' : (s.msg||'');
   const [lt,lc]=loginText(s); $('l'+p).textContent=lt; $('l'+p).className=lc;
