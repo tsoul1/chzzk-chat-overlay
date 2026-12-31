@@ -5668,7 +5668,7 @@ footer .new{color:var(--amber);font-weight:700}
 <!-- 방송 송출 (OBS) -->
 <section class="pane" id="p-obs">
  <div class="box">
-  <div class="swrow"><span class="t"><b>게임 위 오버레이를 방송에서 숨기기</b><span>내 모니터에는 그대로 보이고, OBS 화면 캡처 · 녹화 · 화면 공유 · 스크린샷에는 안 찍혀요. 아래 'OBS로 채팅 송출'은 그대로 나가요.</span></span><button class="sw" id="hide_capture" aria-label="오버레이를 방송에서 숨기기 켜기/끄기"></button></div>
+  <div class="swrow"><span class="t"><b>게임 위 오버레이를 방송에서 숨기기</b><span>내 모니터에는 그대로 보이고, OBS 화면 캡처 · 녹화 · 화면 공유 · 스크린샷에는 안 찍혀요. 아래 'OBS로 채팅 송출'은 그대로 나가요. 캡처보드로 모니터 화면을 그대로 받는 방송에는 보여요.</span></span><button class="sw" id="hide_capture" aria-label="오버레이를 방송에서 숨기기 켜기/끄기"></button></div>
   <div class="msg" id="capmsg"></div>
  </div>
  <div class="box">
